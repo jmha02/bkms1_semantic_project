@@ -132,11 +132,17 @@ class LLMResponse:
 
 class LLMClient:
     def __init__(self, tracker: CostTracker = TRACKER, cache_path: str | None = None,
-                 use_cache: bool = False, timeout: int = 300):
+                 use_cache: bool = False, timeout: int = 300, num_ctx: int = 8192):
+        """
+        num_ctx: context window requested from Ollama. Keep it small: Ollama otherwise
+        allocates the model's maximum context (e.g. 256K tokens), which can push the
+        KV cache out of GPU memory and make every call several times slower.
+        """
         self.tracker = tracker
         self.use_cache = use_cache
         self.cache = DiskCache(cache_path) if cache_path else None
         self.timeout = timeout
+        self.num_ctx = num_ctx
         self._session = requests.Session()
         self._no_think_models: set[str] = set()   # models that reject the `think` flag
 
@@ -158,7 +164,12 @@ class LLMClient:
         latency and can break JSON-only answers. For models without a thinking mode
         the flag is dropped automatically.
         """
-        options = {"temperature": temperature, "num_predict": num_predict, "seed": 42}
+        # Penalties are disabled explicitly: some model defaults (e.g. qwen3.5 ships with
+        # presence_penalty=1.5) penalize words already in the prompt, which biases
+        # yes/no answers toward whichever of "true"/"false" appears less often.
+        options = {"temperature": temperature, "num_predict": num_predict, "seed": 42,
+                   "num_ctx": self.num_ctx, "presence_penalty": 0.0,
+                   "frequency_penalty": 0.0, "repeat_penalty": 1.0}
         key = self._key(model, system, prompt, schema, options, [logprobs, think])
 
         # 1) cache lookup

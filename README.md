@@ -12,9 +12,7 @@ pip install -r requirements.txt
 curl -fsSL https://ollama.com/install.sh | sh
 nohup ollama serve > ollama.log 2>&1 &
 
-ollama pull qwen2.5:3b
-ollama pull qwen2.5:14b
-ollama pull qwen3.5:9b # Select what you want
+ollama pull qwen3.5:9b
 
 # Check
 curl http://127.0.0.1:11434/api/version

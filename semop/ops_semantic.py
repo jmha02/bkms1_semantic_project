@@ -73,7 +73,7 @@ class SemExtract(Operator):
     Extracts a fixed set of attributes from free text and appends them as columns.
 
         SemExtract(
-            client, model="qwen2.5:14b",
+            client, model="qwen3.5:9b",
             template="Name: {name}\\nDescription: {description}\\nFacilities: {facilities}",
             fields=[Field("has_water", "boolean", "..."), ...],
         )
@@ -198,7 +198,7 @@ class SemFilter(Operator):
     name = "SemFilter"
     semantic = True
 
-    SYSTEM = "너는 주어진 정보만 근거로 조건 충족 여부를 판정하는 심사관이다. 근거가 부족하면 false로 답한다."
+    SYSTEM = "너는 주어진 정보만 근거로 조건 충족 여부를 판정하는 심사관이다."
     SCHEMA = {"type": "object", "properties": {"answer": {"type": "boolean"}}, "required": ["answer"]}
 
     def __init__(self, client: LLMClient, model: str, condition: str, template: str,
