@@ -13,6 +13,10 @@ Semantic operators. They call the LLM per row (or per batch of rows) and return 
     Supports a model cascade: a small model decides confident rows, and only the
     uncertain rows are re-judged by a larger model.
 
+- SemAgg
+    input : table + natural-language aggregation instruction
+    output: one-row table with `answer` and `sources` (row indices cited)
+
 Shared optimization switches
 - dedup=True   : rows whose prompt-relevant column values are identical trigger only one
                  LLM call (removes duplicates created by joins)
@@ -24,12 +28,12 @@ from __future__ import annotations
 
 import math
 import re
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from string import Formatter
 
 import pandas as pd
 
-from .llm import LLMClient
+from .llm import LLMClient, parallel_map
 from .pipeline import Operator
 
 _FIELD_RE = re.compile(r"\{(\w+)\}")
@@ -37,11 +41,37 @@ _FIELD_RE = re.compile(r"\{(\w+)\}")
 
 def _template_cols(template: str) -> list[str]:
     """Column names referenced as {col} in a prompt template."""
-    return list(dict.fromkeys(_FIELD_RE.findall(template)))
+    names = [name for _, name, _, _ in Formatter().parse(template) if name]
+    if not names:
+        names = _FIELD_RE.findall(template)
+    return list(dict.fromkeys(names))
+
+
+def check_columns(template: str, df: pd.DataFrame) -> list[str]:
+    """Validate that `template` references at least one column and all exist in `df`."""
+    cols = _template_cols(template)
+    if not cols:
+        raise ValueError(
+            f"template/instruction must reference at least one column in braces, e.g. '{{name}}': {template!r}"
+        )
+    missing = [c for c in cols if c not in df.columns]
+    if missing:
+        raise KeyError(f"columns {missing} are not in the table; available: {list(df.columns)}")
+    return cols
 
 
 def _render(template: str, row: dict) -> str:
     return template.format(**{k: ("" if pd.isna(v) else v) for k, v in row.items()})
+
+
+def _cell_key(v):
+    if v is None or v is pd.NA or (isinstance(v, float) and math.isnan(v)):
+        return (True, None)
+    try:
+        hash(v)
+        return (False, v)
+    except TypeError:
+        return (False, repr(v))
 
 
 def _map_unique(df: pd.DataFrame, cols: list[str], dedup: bool):
@@ -49,10 +79,13 @@ def _map_unique(df: pd.DataFrame, cols: list[str], dedup: bool):
     If dedup, keep only unique rows w.r.t. `cols` and return
     (unique_rows, mapping) where mapping[i] = index of original row i in unique_rows.
     """
+    if len(df) == 0:
+        return df[cols].iloc[0:0].reset_index(drop=True), []
     if not dedup:
         return df[cols].reset_index(drop=True), list(range(len(df)))
-    keys = df[cols].astype(str).agg("\x1f".join, axis=1)
-    codes, _ = pd.factorize(keys)
+
+    keys = [tuple(_cell_key(v) for v in row) for row in df[cols].itertuples(index=False, name=None)]
+    codes, _ = pd.factorize(pd.Series(keys, dtype=object))
     first_idx = pd.Series(range(len(df))).groupby(codes).first().to_numpy()
     return df[cols].iloc[first_idx].reset_index(drop=True), list(codes)
 
@@ -87,17 +120,21 @@ class SemExtract(Operator):
     def __init__(self, client: LLMClient, model: str, template: str, fields: list[Field],
                  dedup: bool = True, batch_size: int = 1, max_workers: int = 4,
                  instruction: str = "다음 텍스트에서 아래 속성들을 추출하라."):
+        if not fields:
+            raise ValueError("SemExtract requires at least one Field")
         self.client, self.model, self.template = client, model, template
         self.fields, self.dedup, self.batch_size = fields, dedup, batch_size
         self.max_workers, self.instruction = max_workers, instruction
         self.cols = _template_cols(template)
-        self.n_failed = 0     # number of rows whose answer could not be parsed
+        if not self.cols:
+            raise ValueError(f"template references no columns in braces: {template!r}")
+        self.n_failed = 0     # number of rows whose answer failed or could not be parsed
 
     # --- JSON schema ------------------------------------------------------
     def _item_schema(self) -> dict:
         props = {}
         for f in self.fields:
-            p = {"type": f.type, "description": f.description}
+            p: dict = {"type": f.type, "description": f.description}
             if f.enum:
                 p["enum"] = f.enum
             props[f.name] = p
@@ -114,7 +151,7 @@ class SemExtract(Operator):
     def _extract_one(self, row: dict) -> dict | None:
         prompt = f"{self.instruction}\n\n[텍스트]\n{_render(self.template, row)}\n\n[속성]\n{self._field_doc()}"
         r = self.client.chat(prompt, self.model, system=self.SYSTEM, schema=self._item_schema())
-        return r.data
+        return r.data if isinstance(r.data, dict) else None
 
     def _extract_batch(self, rows: list[dict]) -> list[dict | None]:
         body = "\n\n".join(f"[텍스트 {i}]\n{_render(self.template, row)}" for i, row in enumerate(rows))
@@ -126,34 +163,54 @@ class SemExtract(Operator):
             "required": ["items"]}
         prompt = (f"{self.instruction} 텍스트가 {len(rows)}개 있다. 각 텍스트마다 하나씩, idx를 붙여 답하라.\n\n"
                   f"{body}\n\n[속성]\n{self._field_doc()}")
+        num_predict = max(512, 128 * len(self.fields) * len(rows))
         r = self.client.chat(prompt, self.model, system=self.SYSTEM, schema=schema,
-                             num_predict=256 * len(rows))
+                             num_predict=num_predict)
         out: list[dict | None] = [None] * len(rows)
-        for it in (r.data or {}).get("items", []):
-            i = it.pop("idx", None)
-            if isinstance(i, int) and 0 <= i < len(rows):
-                out[i] = it
+        if not isinstance(r.data, dict):
+            return out
+        items = r.data.get("items")
+        if not isinstance(items, list):
+            return out
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            row_dict = dict(it)
+            i = row_dict.pop("idx", None)
+            if isinstance(i, int) and not isinstance(i, bool) and 0 <= i < len(rows):
+                out[i] = row_dict
         return out
 
     def run(self, df: pd.DataFrame) -> pd.DataFrame:
-        uniq, mapping = _map_unique(df, self.cols, self.dedup)
+        check_columns(self.template, df)
+        out = df.reset_index(drop=True).copy()
+        if len(out) == 0:
+            self.n_failed = 0
+            for f in self.fields:
+                out[f.name] = pd.Series(dtype=object)
+            return out
+
+        uniq, mapping = _map_unique(out, self.cols, self.dedup)
         rows = uniq.to_dict("records")
 
         if self.batch_size <= 1:
-            with ThreadPoolExecutor(self.max_workers) as ex:
-                results = list(ex.map(self._extract_one, rows))
+            results = parallel_map(self._extract_one, rows, self.max_workers)
         else:
             chunks = [rows[i:i + self.batch_size] for i in range(0, len(rows), self.batch_size)]
-            with ThreadPoolExecutor(self.max_workers) as ex:
-                results = [x for chunk in ex.map(self._extract_batch, chunks) for x in chunk]
+            chunk_results = parallel_map(self._extract_batch, chunks, self.max_workers)
+            results = []
+            for chunk, res in zip(chunks, chunk_results):
+                if res is None:
+                    results.extend([None] * len(chunk))
+                else:
+                    results.extend(res)
 
         self.n_failed = sum(r is None for r in results)
         default = {f.name: None for f in self.fields}
         extracted = pd.DataFrame([{**default, **(r or {})} for r in results],
                                  columns=[f.name for f in self.fields])
-        out = df.reset_index(drop=True).copy()
         for f in self.fields:
-            out[f.name] = extracted[f.name].to_numpy()[mapping] if len(out) else []
+            out[f.name] = extracted[f.name].to_numpy()[mapping]
         return out
 
     def describe(self):
@@ -193,7 +250,8 @@ class SemFilter(Operator):
     Sweeping (lo, hi) produces an accuracy-vs-cost curve.
 
     With keep_all=True no row is dropped; the decision columns
-    (sem_pass, sem_p_true, sem_judge_model) are attached instead (useful for evaluation).
+    ({prefix}pass, {prefix}p_true, {prefix}judge_model, {prefix}failed)
+    are attached instead (useful for evaluation).
     """
     name = "SemFilter"
     semantic = True
@@ -203,49 +261,151 @@ class SemFilter(Operator):
 
     def __init__(self, client: LLMClient, model: str, condition: str, template: str,
                  cascade_model: str | None = None, lo: float = 0.2, hi: float = 0.8,
-                 dedup: bool = True, max_workers: int = 4, keep_all: bool = False):
+                 dedup: bool = True, max_workers: int = 4, keep_all: bool = False,
+                 prefix: str = "sem_"):
+        if not (0.0 <= lo <= hi <= 1.0):
+            raise ValueError(f"Expected 0.0 <= lo <= hi <= 1.0, got lo={lo}, hi={hi}")
         self.client, self.model, self.condition, self.template = client, model, condition, template
         self.cascade_model, self.lo, self.hi = cascade_model, lo, hi
         self.dedup, self.max_workers, self.keep_all = dedup, max_workers, keep_all
+        self.prefix = prefix
         self.cols = _template_cols(template)
+        if not self.cols:
+            raise ValueError(f"template references no columns in braces: {template!r}")
+        self.n_failed = 0
         self.stats: dict = {}
 
     def _prompt(self, row: dict) -> str:
         return (f"[정보]\n{_render(self.template, row)}\n\n[조건]\n{self.condition}\n\n"
                 f"위 정보가 조건을 만족하면 answer=true, 아니면 false로 JSON으로 답하라.")
 
-    def _judge(self, row: dict, model: str) -> tuple[bool, float]:
+    def _judge(self, row: dict, model: str) -> tuple[bool, float, bool]:
         r = self.client.chat(self._prompt(row), model, system=self.SYSTEM, schema=self.SCHEMA,
                              logprobs=True, num_predict=16)
-        ans = bool((r.data or {}).get("answer", False))
+        if not isinstance(r.data, dict) or "answer" not in r.data:
+            return False, 0.0, False
+        ans = bool(r.data["answer"])
         p = p_true_from_logprobs(r.logprobs)
-        return ans, (p if p is not None else float(ans))
+        return ans, (p if p is not None else float(ans)), True
 
     def run(self, df: pd.DataFrame) -> pd.DataFrame:
-        uniq, mapping = _map_unique(df, self.cols, self.dedup)
+        check_columns(self.template, df)
+        out = df.reset_index(drop=True).copy()
+        p_col = f"{self.prefix}pass"
+        prob_col = f"{self.prefix}p_true"
+        model_col = f"{self.prefix}judge_model"
+        fail_col = f"{self.prefix}failed"
+
+        if len(out) == 0:
+            self.n_failed = 0
+            self.stats = {"rows": 0, "escalated": 0, "escalation_rate": 0.0, "failed": 0}
+            out[p_col] = pd.Series(dtype=bool)
+            out[prob_col] = pd.Series(dtype="float64")
+            out[model_col] = pd.Series(dtype=object)
+            out[fail_col] = pd.Series(dtype=bool)
+            return out
+
+        uniq, mapping = _map_unique(out, self.cols, self.dedup)
         rows = uniq.to_dict("records")
 
-        with ThreadPoolExecutor(self.max_workers) as ex:
-            first = list(ex.map(lambda r: self._judge(r, self.model), rows))
-        ans = [a for a, _ in first]
-        prob = [p for _, p in first]
+        first = parallel_map(lambda r: self._judge(r, self.model), rows, self.max_workers)
+        ans = [item[0] if item is not None else False for item in first]
+        prob = [item[1] if item is not None else 0.0 for item in first]
+        ok = [item[2] if item is not None else False for item in first]
         judged_by = [self.model] * len(rows)
 
+        escalated = 0
         if self.cascade_model:
-            unsure = [i for i, p in enumerate(prob) if self.lo < p < self.hi]
-            with ThreadPoolExecutor(self.max_workers) as ex:
-                second = list(ex.map(lambda i: self._judge(rows[i], self.cascade_model), unsure))
-            for i, (a, p) in zip(unsure, second):
-                ans[i], prob[i], judged_by[i] = a, p, self.cascade_model
-            self.stats = {"rows": len(rows), "escalated": len(unsure),
-                          "escalation_rate": round(len(unsure) / max(len(rows), 1), 3)}
+            unsure = [i for i, (p, is_ok) in enumerate(zip(prob, ok)) if is_ok and self.lo < p < self.hi]
+            escalated = len(unsure)
+            if unsure:
+                second = parallel_map(
+                    lambda i: self._judge(rows[i], self.cascade_model), unsure, self.max_workers
+                )
+                for i, item in zip(unsure, second):
+                    judged_by[i] = self.cascade_model
+                    if item is None:
+                        ans[i], prob[i], ok[i] = False, 0.0, False
+                    else:
+                        ans[i], prob[i], ok[i] = item
 
-        out = df.reset_index(drop=True).copy()
-        out["sem_pass"] = [ans[m] for m in mapping]
-        out["sem_p_true"] = [round(prob[m], 4) for m in mapping]
-        out["sem_judge_model"] = [judged_by[m] for m in mapping]
-        return out if self.keep_all else out[out["sem_pass"]].reset_index(drop=True)
+        self.n_failed = sum(1 for is_ok in ok if not is_ok)
+        self.stats = {
+            "rows": len(rows),
+            "escalated": escalated,
+            "escalation_rate": round(escalated / max(len(rows), 1), 3),
+            "failed": self.n_failed,
+        }
+
+        out[p_col] = [ans[m] for m in mapping]
+        out[prob_col] = [round(prob[m], 4) for m in mapping]
+        out[model_col] = [judged_by[m] for m in mapping]
+        out[fail_col] = [not ok[m] for m in mapping]
+        return out if self.keep_all else out[out[p_col]].reset_index(drop=True)
 
     def describe(self):
         c = f", cascade->{self.cascade_model} ({self.lo},{self.hi})" if self.cascade_model else ""
         return f"SemFilter('{self.condition}'; model={self.model}{c})"
+
+
+# ===========================================================================
+# SemAgg
+# ===========================================================================
+class SemAgg(Operator):
+    """
+    Combines all input rows into a single summary/answer row using one LLM call.
+
+    Returns a 1-row DataFrame with columns `answer` (text or parsed dict if `schema`
+    is provided) and `sources` (list of input DataFrame index values).
+    """
+    name = "SemAgg"
+    semantic = True
+
+    SYSTEM = ("너는 여러 개의 레코드를 종합해 하나의 답을 작성하는 분석가다. "
+              "주어진 레코드 내용만 근거로 답하고, 근거가 되는 레코드의 id를 인용하라.")
+
+    def __init__(self, client: LLMClient, model: str, instruction: str,
+                 template: str | None = None, schema: dict | None = None,
+                 num_predict: int = 1024):
+        self.client, self.model = client, model
+        self.instruction, self.template = instruction, template
+        self.schema, self.num_predict = schema, num_predict
+        self.cols = _template_cols(template or instruction)
+        if not self.cols:
+            raise ValueError(
+                "SemAgg requires at least one column placeholder in `template` or `instruction`"
+            )
+        self.n_failed = 0
+
+    def _render_row(self, row: pd.Series) -> str:
+        if self.template is not None:
+            return _render(self.template, row.to_dict())
+        return "\n".join(f"{c}: {'' if pd.isna(row[c]) else row[c]}" for c in self.cols)
+
+    def _task_instruction(self) -> str:
+        if self.template is not None:
+            return self.instruction
+        return self.instruction.format(**{c: c for c in self.cols})
+
+    def run(self, df: pd.DataFrame) -> pd.DataFrame:
+        source_spec = self.template if self.template is not None else self.instruction
+        check_columns(source_spec, df)
+
+        if len(df) == 0:
+            self.n_failed = 0
+            return pd.DataFrame([{"answer": None, "sources": []}])
+
+        body = "\n\n".join(f"[id: {idx}]\n{self._render_row(row)}" for idx, row in df.iterrows())
+        prompt = f"{self._task_instruction()}\n\n[레코드]\n{body}"
+        r = self.client.chat(prompt, self.model, system=self.SYSTEM,
+                             schema=self.schema, num_predict=self.num_predict)
+        if self.schema is not None:
+            answer = r.data
+            self.n_failed = 0 if isinstance(r.data, dict) else 1
+        else:
+            answer = r.text
+            self.n_failed = 0
+        return pd.DataFrame([{"answer": answer, "sources": list(df.index)}])
+
+    def describe(self):
+        return f"SemAgg('{self.instruction}'; model={self.model})"

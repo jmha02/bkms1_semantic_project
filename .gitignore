@@ -1,3 +1,19 @@
+# Project data & outputs
 data/
+results/
 logs/
+
+# Python / build / test caches
 __pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+
+# Local LLM caches, logs, secrets & OS files
+*.sqlite
+*.db
+*.log
+.env
+.DS_Store

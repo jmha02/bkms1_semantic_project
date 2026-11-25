@@ -1,0 +1,431 @@
+"""
+Domain-specific query parser, semantic operators, and comparison pipelines
+for the BKMS1 Assignment 3 Seoul Apartment Recommendation project.
+
+Implements the architecture from the project proposal:
+- QueryParser / ParsedQuery: natural-language query -> quantitative + semantic constraints
+- SemParkFeatureExtract: extracts water/trail/rest/slope/senior-friendliness from park text
+- SemSuitabilityFilter : judges qualitative walkability/suitability (supports model cascade)
+- Baseline 1 (Keyword) vs Baseline 2 (Unoptimized, SemOp-first) vs Optimized (Pushdown + Dedup + Batch + Cascade + Cache)
+"""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+
+import pandas as pd
+
+from .llm import TRACKER, CostTracker, LLMClient
+from .ops_relational import GroupAgg, KeywordExtract, KeywordFilter, ScoreRank, SpatialJoin, SQLFilter
+from .ops_semantic import Field, SemAgg, SemExtract, SemFilter
+from .pipeline import Pipeline
+
+
+# ---------------------------------------------------------------------------
+# Query Parser / Planner
+# ---------------------------------------------------------------------------
+@dataclass
+class ParsedQuery:
+    district: str | None = None
+    max_price_manwon: int | None = None      # e.g. 10억 원 -> 100000 (만원)
+    park_max_dist_m: float = 500.0
+    hospital_max_dist_m: float | None = 10_000.0
+    require_large_hospital: bool = True
+    semantic_condition: str = "수변 또는 산책로와 휴식공간이 있고 경사가 완만하여 고령자도 쾌적하게 산책하기 적합한 공원이다."
+    raw_query: str = ""
+
+
+class QueryParser:
+    """
+    Parses a Korean natural-language apartment query into quantitative SQL/spatial
+    constraints and a qualitative semantic condition.
+
+    Uses `client` + `model` when provided (with JSON schema), falling back to
+    deterministic regex parsing (`parse_rule`) if `client` is None or parsing fails.
+    """
+
+    SYSTEM = (
+        "너는 서울시 아파트 추천 질의를 정량 조건과 정성 조건으로 분해하는 Query Planner다. "
+        "금액은 만원 단위 정수로 변환하라(예: 10억 원 -> 100000). 거리는 미터(m) 단위 숫자로 변환하라."
+    )
+    SCHEMA = {
+        "type": "object",
+        "properties": {
+            "district": {"type": ["string", "null"], "description": "서울 자치구명 (예: 관악구)"},
+            "max_price_manwon": {"type": ["integer", "null"], "description": "최대 매매가 (만원)"},
+            "park_max_dist_m": {"type": "number", "description": "공원 최대 거리 (미터)"},
+            "hospital_max_dist_m": {"type": ["number", "null"], "description": "병원 최대 거리 (미터)"},
+            "require_large_hospital": {"type": "boolean", "description": "대형병원/종합병원 필요 여부"},
+            "semantic_condition": {"type": "string", "description": "공원/보행환경 정성 평가 조건"},
+        },
+        "required": [
+            "district", "max_price_manwon", "park_max_dist_m",
+            "hospital_max_dist_m", "require_large_hospital", "semantic_condition",
+        ],
+    }
+
+    @staticmethod
+    def parse_rule(query: str) -> ParsedQuery:
+        pq = ParsedQuery(raw_query=query)
+
+        m_gu = re.search(r"([가-힣]{2,4}구)", query)
+        if m_gu:
+            pq.district = m_gu.group(1)
+
+        m_price = re.search(r"(\d+(?:\.\d+)?)\s*억", query)
+        if m_price:
+            pq.max_price_manwon = int(round(float(m_price.group(1)) * 10_000))
+
+        # Match distance before "공원" or "이내에 공원"
+        m_park = re.search(r"(\d+(?:\.\d+)?)\s*(km|m)\s*이내[^.,]*?공원", query, re.IGNORECASE)
+        if m_park:
+            val, unit = float(m_park.group(1)), m_park.group(2).lower()
+            pq.park_max_dist_m = val * 1000.0 if unit == "km" else val
+
+        m_hosp = re.search(r"(\d+(?:\.\d+)?)\s*(km|m)\s*이내[^.,]*?병원", query, re.IGNORECASE)
+        if m_hosp:
+            val, unit = float(m_hosp.group(1)), m_hosp.group(2).lower()
+            pq.hospital_max_dist_m = val * 1000.0 if unit == "km" else val
+
+        pq.require_large_hospital = any(k in query for k in ("대형병원", "종합병원", "대학병원"))
+
+        qual_clues = []
+        if "수변" in query:
+            qual_clues.append("수변 산책이 가능하고")
+        if "보행환경" in query or "상권" in query:
+            qual_clues.append("보행환경과 생활 편의성이 좋으며")
+        if "고령" in query or "노인" in query:
+            qual_clues.append("고령자가 안전하게 이용하기에")
+        if qual_clues:
+            pq.semantic_condition = " ".join(qual_clues) + " 산책 및 휴식에 적합한 공원 환경이다."
+        return pq
+
+    def parse(self, query: str, client: LLMClient | None = None,
+              model: str | None = None) -> ParsedQuery:
+        fallback = self.parse_rule(query)
+        if client is None or not model:
+            return fallback
+        try:
+            r = client.chat(
+                f"다음 아파트 추천 질의를 구조화하라:\n{query}",
+                model=model,
+                system=self.SYSTEM,
+                schema=self.SCHEMA,
+                num_predict=256,
+            )
+            if isinstance(r.data, dict):
+                return ParsedQuery(
+                    district=r.data.get("district") or fallback.district,
+                    max_price_manwon=r.data.get("max_price_manwon") or fallback.max_price_manwon,
+                    park_max_dist_m=float(r.data.get("park_max_dist_m") or fallback.park_max_dist_m),
+                    hospital_max_dist_m=(
+                        float(r.data["hospital_max_dist_m"])
+                        if r.data.get("hospital_max_dist_m") is not None
+                        else fallback.hospital_max_dist_m
+                    ),
+                    require_large_hospital=bool(r.data.get("require_large_hospital", fallback.require_large_hospital)),
+                    semantic_condition=str(r.data.get("semantic_condition") or fallback.semantic_condition),
+                    raw_query=query,
+                )
+        except Exception:
+            pass
+        return fallback
+
+
+# ---------------------------------------------------------------------------
+# Domain Semantic Operators (Proposal Section 3.2)
+# ---------------------------------------------------------------------------
+PARK_FIELDS: list[Field] = [
+    Field("has_water", "boolean", "하천, 연못, 호수, 수변 산책로 등 이용 가능한 수변 환경이 있는지 여부"),
+    Field("has_walking_trail", "boolean", "실제로 이용 가능한 산책로, 보행로 또는 둘레길이 있는지 여부"),
+    Field("has_rest_area", "boolean", "벤치, 정자, 쉼터, 휴게시설 등 휴식 공간이 있는지 여부"),
+    Field("slope_level", "string", "보행로 경사 수준", enum=["평지", "완만", "급경사", "정보없음"]),
+    Field("senior_friendly", "boolean", "계단이 적고 경사가 완만하거나 무장애길 등이 있어 고령자 산책에 적합한지 여부"),
+]
+
+DEFAULT_PARK_TEMPLATE = "공원명: {name}\n설명: {description}\n주요시설: {facilities}"
+DEFAULT_SUITABILITY_TEMPLATE = (
+    "공원명: {name}\n설명: {description}\n주요시설: {facilities}\n"
+    "추출속성: 수변={has_water}, 산책로={has_walking_trail}, 쉼터={has_rest_area}, "
+    "경사={slope_level}, 고령자친화={senior_friendly}"
+)
+
+
+class SemParkFeatureExtract(SemExtract):
+    """Domain preset of `SemExtract` for urban park descriptions (proposal 3.2)."""
+    name = "SemParkFeatureExtract"
+
+    def __init__(self, client: LLMClient, model: str,
+                 template: str = DEFAULT_PARK_TEMPLATE,
+                 fields: list[Field] | None = None,
+                 dedup: bool = True, batch_size: int = 1, max_workers: int = 4):
+        super().__init__(
+            client=client,
+            model=model,
+            template=template,
+            fields=fields or PARK_FIELDS,
+            dedup=dedup,
+            batch_size=batch_size,
+            max_workers=max_workers,
+            instruction="다음 도시공원 소개와 시설 설명을 읽고, 부정 표현(불가/폐쇄/없음/부적합 등)을 정확히 구분하여 아래 속성을 추출하라.",
+        )
+
+
+class SemSuitabilityFilter(SemFilter):
+    """Domain preset of `SemFilter` for qualitative walking/living suitability (proposal 3.2)."""
+    name = "SemSuitabilityFilter"
+
+    def __init__(self, client: LLMClient, model: str, condition: str,
+                 template: str = DEFAULT_SUITABILITY_TEMPLATE,
+                 cascade_model: str | None = None, lo: float = 0.2, hi: float = 0.8,
+                 dedup: bool = True, max_workers: int = 4, keep_all: bool = False,
+                 prefix: str = "sem_"):
+        super().__init__(
+            client=client,
+            model=model,
+            condition=condition,
+            template=template,
+            cascade_model=cascade_model,
+            lo=lo,
+            hi=hi,
+            dedup=dedup,
+            max_workers=max_workers,
+            keep_all=keep_all,
+            prefix=prefix,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Proposal Comparison Pipelines (Section 4.1)
+# ---------------------------------------------------------------------------
+def _apt_where_clause(pq: ParsedQuery) -> str:
+    clauses = []
+    if pq.district:
+        safe_gu = pq.district.replace("'", "''")
+        clauses.append(f"district = '{safe_gu}'")
+    if pq.max_price_manwon is not None:
+        clauses.append(f"price_manwon <= {int(pq.max_price_manwon)}")
+    return " AND ".join(clauses) if clauses else "1 = 1"
+
+
+def _add_hospital_steps(p: Pipeline, pq: ParsedQuery, apt_step: str) -> str:
+    if pq.hospital_max_dist_m is None:
+        return apt_step
+    if pq.require_large_hospital:
+        p.add(
+            "sql_hospitals",
+            lambda ctx: SQLFilter("is_large = true").run(ctx["hospitals"]),
+            inputs="hospitals",
+        )
+        hosp_src = "sql_hospitals"
+    else:
+        hosp_src = "hospitals"
+
+    p.add(
+        "join_hospitals",
+        lambda ctx, a=apt_step, h=hosp_src: SpatialJoin(
+            pq.hospital_max_dist_m, right_prefix="hosp_"
+        ).run(ctx[a], ctx[h]),
+        inputs=[apt_step, hosp_src],
+    )
+    p.add(
+        "agg_hospitals",
+        lambda ctx: GroupAgg(
+            by=["apt_id", "apt_name", "district", "price_manwon", "area_m2", "lat", "lon"],
+            aggs={
+                "min_hosp_dist_m": ("dist_m", "min"),
+                "hosp_count": ("hosp_hosp_id", "count"),
+            },
+        ).run(ctx["join_hospitals"]),
+        inputs="join_hospitals",
+    )
+    return "agg_hospitals"
+
+
+def _add_final_rank_steps(p: Pipeline, park_join_step: str, top_k: int = 10) -> None:
+    p.add(
+        "agg_apartments",
+        lambda ctx: GroupAgg(
+            by=["apt_id", "apt_name", "district", "price_manwon", "area_m2"],
+            aggs={
+                "suitable_parks": ("park_park_id", "nunique"),
+                "min_park_dist_m": ("dist_m", "min"),
+                "min_hosp_dist_m": ("min_hosp_dist_m", "min"),
+                "water_parks": ("park_has_water", "sum"),
+                "senior_parks": ("park_senior_friendly", "sum"),
+            },
+        ).run(ctx[park_join_step]),
+        inputs=park_join_step,
+    )
+    p.add(
+        "score_rank",
+        lambda ctx: ScoreRank(
+            weights={
+                "suitable_parks": 0.35,
+                "water_parks": 0.20,
+                "senior_parks": 0.20,
+                "min_park_dist_m": -0.15,
+                "price_manwon": -0.10,
+            },
+            k=top_k,
+        ).run(ctx["agg_apartments"]),
+        inputs="agg_apartments",
+    )
+
+
+def build_baseline1_keyword(pq: ParsedQuery, top_k: int = 10,
+                            tracker: CostTracker = TRACKER) -> Pipeline:
+    """Baseline 1: SQL + SpatialJoin + deterministic keyword extraction & filter (0 LLM calls)."""
+    p = Pipeline("Baseline1_Keyword", tracker=tracker)
+    p.add("sql_apartments", lambda ctx: SQLFilter(_apt_where_clause(pq)).run(ctx["apartments"]),
+          inputs="apartments")
+    apt_ready = _add_hospital_steps(p, pq, "sql_apartments")
+
+    p.add(
+        "join_parks",
+        lambda ctx: SpatialJoin(pq.park_max_dist_m, right_prefix="park_").run(ctx[apt_ready], ctx["parks"]),
+        inputs=[apt_ready, "parks"],
+    )
+    p.add(
+        "kw_extract",
+        lambda ctx: KeywordExtract(
+            columns=["park_name", "park_description", "park_facilities"],
+            bool_rules={
+                "park_has_water": ["하천", "수변", "연못", "호수", "분수", "도림천"],
+                "park_has_walking_trail": ["산책로", "보행로", "둘레길", "데크길", "트랙"],
+                "park_has_rest_area": ["벤치", "정자", "쉼터", "휴게"],
+                "park_senior_friendly": ["무장애", "평지", "완만", "고령자", "유모차"],
+            },
+            enum_rules={
+                "park_slope_level": ("정보없음", [
+                    ("급경사", ["급경사", "가파른", "계단"]),
+                    ("평지", ["평지", "평탄"]),
+                    ("완만", ["완만", "무장애"]),
+                ])
+            },
+        ).run(ctx["join_parks"]),
+        inputs="join_parks",
+    )
+    p.add(
+        "kw_filter",
+        lambda ctx: KeywordFilter(
+            columns=["park_name", "park_description", "park_facilities"],
+            keywords=["산책로", "수변", "보행로", "쉼터", "데크길"],
+            mode="any",
+        ).run(ctx["kw_extract"]),
+        inputs="kw_extract",
+    )
+    _add_final_rank_steps(p, "kw_filter", top_k=top_k)
+    return p
+
+
+def build_baseline2_unoptimized(pq: ParsedQuery, client: LLMClient, model: str,
+                                top_k: int = 10, max_workers: int = 4,
+                                tracker: CostTracker = TRACKER) -> Pipeline:
+    """
+    Baseline 2 (Unoptimized): runs SemParkFeatureExtract and SemSuitabilityFilter
+    across ALL parks BEFORE SQL/Spatial filter pushdown (dedup=False, batch_size=1, no cascade).
+    """
+    p = Pipeline("Baseline2_Unoptimized", tracker=tracker)
+    p.add(
+        "sem_extract_all_parks",
+        lambda ctx: SemParkFeatureExtract(
+            client, model=model, dedup=False, batch_size=1, max_workers=max_workers
+        ).run(ctx["parks"]),
+        semantic=True,
+        inputs="parks",
+    )
+    p.add(
+        "sem_filter_all_parks",
+        lambda ctx: SemSuitabilityFilter(
+            client, model=model, condition=pq.semantic_condition,
+            dedup=False, max_workers=max_workers,
+        ).run(ctx["sem_extract_all_parks"]),
+        semantic=True,
+        inputs="sem_extract_all_parks",
+    )
+    p.add("sql_apartments", lambda ctx: SQLFilter(_apt_where_clause(pq)).run(ctx["apartments"]),
+          inputs="apartments")
+    apt_ready = _add_hospital_steps(p, pq, "sql_apartments")
+    p.add(
+        "join_parks",
+        lambda ctx: SpatialJoin(pq.park_max_dist_m, right_prefix="park_").run(
+            ctx[apt_ready], ctx["sem_filter_all_parks"]
+        ),
+        inputs=[apt_ready, "sem_filter_all_parks"],
+    )
+    _add_final_rank_steps(p, "join_parks", top_k=top_k)
+    return p
+
+
+def build_optimized(pq: ParsedQuery, client: LLMClient, model: str,
+                    cascade_model: str | None = None, lo: float = 0.2, hi: float = 0.8,
+                    batch_size: int = 1, max_workers: int = 4, top_k: int = 10,
+                    with_summary: bool = False, summary_model: str | None = None,
+                    tracker: CostTracker = TRACKER) -> Pipeline:
+    """
+    Optimized pipeline (Proposal 4.1 + Assignment R4):
+      1) SQLFilter + SpatialJoin pushdown BEFORE any LLM call
+      2) SemParkFeatureExtract with dedup=True (and optional batch_size > 1)
+      3) SemSuitabilityFilter with dedup=True and optional model cascade
+      4) GroupAgg + ScoreRank (+ optional SemAgg recommendation summary)
+    """
+    p = Pipeline("Optimized_Pushdown", tracker=tracker)
+    p.add("sql_apartments", lambda ctx: SQLFilter(_apt_where_clause(pq)).run(ctx["apartments"]),
+          inputs="apartments")
+    apt_ready = _add_hospital_steps(p, pq, "sql_apartments")
+    p.add(
+        "join_parks",
+        lambda ctx: SpatialJoin(pq.park_max_dist_m, right_prefix="park_").run(ctx[apt_ready], ctx["parks"]),
+        inputs=[apt_ready, "parks"],
+    )
+
+    park_template = "공원명: {park_name}\n설명: {park_description}\n주요시설: {park_facilities}"
+    park_fields_prefixed = [
+        Field(f"park_{f.name}", f.type, f.description, f.enum) for f in PARK_FIELDS
+    ]
+    suitability_template = (
+        "공원명: {park_name}\n설명: {park_description}\n주요시설: {park_facilities}\n"
+        "추출속성: 수변={park_has_water}, 산책로={park_has_walking_trail}, 쉼터={park_has_rest_area}, "
+        "경사={park_slope_level}, 고령자친화={park_senior_friendly}"
+    )
+
+    p.add(
+        "sem_extract_matched_parks",
+        lambda ctx: SemParkFeatureExtract(
+            client, model=model, template=park_template, fields=park_fields_prefixed,
+            dedup=True, batch_size=batch_size, max_workers=max_workers,
+        ).run(ctx["join_parks"]),
+        semantic=True,
+        inputs="join_parks",
+    )
+    p.add(
+        "sem_filter_matched_parks",
+        lambda ctx: SemSuitabilityFilter(
+            client, model=model, condition=pq.semantic_condition,
+            template=suitability_template,
+            cascade_model=cascade_model, lo=lo, hi=hi,
+            dedup=True, max_workers=max_workers,
+        ).run(ctx["sem_extract_matched_parks"]),
+        semantic=True,
+        inputs="sem_extract_matched_parks",
+    )
+    _add_final_rank_steps(p, "sem_filter_matched_parks", top_k=top_k)
+
+    if with_summary:
+        p.add(
+            "sem_summary",
+            lambda ctx: SemAgg(
+                client,
+                model=summary_model or cascade_model or model,
+                instruction="추천된 상위 아파트들의 가격, 공원/병원 접근성, 수변·고령자 친화 공원 특징을 비교해 3문장 이내로 추천 요약을 작성하라.",
+                template=(
+                    "아파트={apt_name} ({district}), 가격={price_manwon}만원, "
+                    "적합공원={suitable_parks}개 (수변={water_parks}, 고령자친화={senior_parks}), "
+                    "최근접공원={min_park_dist_m}m, 최근접대형병원={min_hosp_dist_m}m, 점수={score}"
+                ),
+            ).run(ctx["score_rank"]),
+            semantic=True,
+            inputs="score_rank",
+        )
+    return p
