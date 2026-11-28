@@ -70,12 +70,20 @@ def _find_col(df: pd.DataFrame, candidates: Iterable[str]) -> str | None:
     return None
 
 
+_SEOUL_GU_RE = re.compile(
+    r"(강남구|강동구|강북구|강서구|관악구|광진구|구로구|금천구|노원구|도봉구|동대문구|"
+    r"동작구|마포구|서대문구|서초구|성동구|성북구|송파구|양천구|영등포구|용산구|은평구|"
+    r"종로구|중랑구|중구)"
+)
+
+
 def _extract_gu(series: pd.Series) -> pd.Series:
     def _one(val):
         if pd.isna(val):
             return ""
-        m = re.search(r"([가-힣]{2,4}구)", str(val))
-        return m.group(1) if m else str(val).strip()
+        s = str(val).strip()
+        m = _SEOUL_GU_RE.search(s) or re.search(r"(?:^|\s)([가-힣]{1,4}구)(?=\s|$)", s)
+        return m.group(1) if m else s
 
     return series.apply(_one)
 
@@ -158,11 +166,29 @@ def fetch_seoul_api(api_key: str, service: str, max_rows: int = 5000,
 # ---------------------------------------------------------------------------
 # Standardizers per table
 # ---------------------------------------------------------------------------
+def _coalesce_cols(df: pd.DataFrame, candidates: Iterable[str]) -> pd.Series | None:
+    """Return the first non-empty string value across matching candidate columns."""
+    found = []
+    for cand in candidates:
+        col = _find_col(df, [cand])
+        if col and col not in found:
+            found.append(col)
+    if not found:
+        return None
+    out = pd.Series([""] * len(df), index=df.index, dtype=object)
+    for col in found:
+        vals = df[col].fillna("").astype(str).str.strip()
+        out = out.where(out != "", vals)
+    return out
+
+
 def standardize_parks(df: pd.DataFrame, seoul_only: bool = True) -> pd.DataFrame:
     id_c = _find_col(df, ["park_id", "SN", "P_IDX", "관리번호", "공원번호", "연번", "id"])
     name_c = _find_col(df, ["name", "PARK_NM", "P_PARK", "공원명", "시설명"])
-    gu_c = _find_col(df, ["district", "RGN", "P_ZONE", "지역", "자치구", "시군구",
-                          "소재지도로명주소", "소재지지번주소", "PARK_ADDR", "P_ADDR", "공원주소"])
+    gu_candidates = [
+        "district", "RGN", "P_ZONE", "지역", "자치구", "시군구",
+        "소재지도로명주소", "소재지지번주소", "PARK_ADDR", "P_ADDR", "공원주소", "관리기관명",
+    ]
     lat_c = _find_col(df, ["lat", "YCRD", "LATITUDE", "Y좌표(WGS84)", "위도", "Y좌표"])
     lon_c = _find_col(df, ["lon", "XCRD", "LONGITUDE", "X좌표(WGS84)", "경도", "X좌표"])
     desc_c = _find_col(df, ["description", "PARK_OTLN", "P_LIST_CONTENT", "공원개요", "설명", "소개"])
@@ -181,8 +207,8 @@ def standardize_parks(df: pd.DataFrame, seoul_only: bool = True) -> pd.DataFrame
         raise KeyError(f"Parks table requires name/lat/lon columns. Found: {list(df.columns)}")
 
     work = df.copy()
-    if seoul_only and gu_c:
-        addr_s = work[gu_c].fillna("").astype(str)
+    addr_s = _coalesce_cols(work, gu_candidates)
+    if seoul_only and addr_s is not None:
         # Keep rows whose address/region is in Seoul (either starts with 서울 or is a Seoul gu)
         seoul_gus = (
             "강남구|강동구|강북구|강서구|관악구|광진구|구로구|금천구|노원구|도봉구|동대문구|"
@@ -192,13 +218,14 @@ def standardize_parks(df: pd.DataFrame, seoul_only: bool = True) -> pd.DataFrame
         is_seoul = addr_s.str.contains("서울", na=False) | addr_s.str.fullmatch(seoul_gus, na=False)
         if is_seoul.any():
             work = work[is_seoul].reset_index(drop=True)
+            addr_s = addr_s[is_seoul].reset_index(drop=True)
 
     out = pd.DataFrame()
     out["park_id"] = (
         work[id_c].astype(str) if id_c else [f"P{i + 1:04d}" for i in range(len(work))]
     )
     out["name"] = work[name_c].fillna("").astype(str).str.strip()
-    out["district"] = _extract_gu(work[gu_c]) if gu_c else ""
+    out["district"] = _extract_gu(addr_s) if addr_s is not None else ""
     out["lat"] = pd.to_numeric(work[lat_c], errors="coerce")
     out["lon"] = pd.to_numeric(work[lon_c], errors="coerce")
 
@@ -246,8 +273,8 @@ def standardize_parks(df: pd.DataFrame, seoul_only: bool = True) -> pd.DataFrame
     return out.reset_index(drop=True)
 
 
-def merge_parks(primary: pd.DataFrame, secondary: pd.DataFrame) -> pd.DataFrame:
-    """Combine SearchParkInfoService (rich descriptions) with National Urban Park Standard rows."""
+def merge_parks(primary: pd.DataFrame, secondary: pd.DataFrame, id_prefix: str = "NP") -> pd.DataFrame:
+    """Combine SearchParkInfoService (rich descriptions) with additional park rows."""
     p = primary.copy()
     s = secondary.copy()
     seen = set(zip(p["district"], p["name"].str.replace(r"\s+", "", regex=True)))
@@ -255,8 +282,18 @@ def merge_parks(primary: pd.DataFrame, secondary: pd.DataFrame) -> pd.DataFrame:
         (gu, re.sub(r"\s+", "", str(nm))) not in seen
         for gu, nm in zip(s["district"], s["name"])
     ]
-    s_extra = s[keep_mask].copy()
-    s_extra["park_id"] = [f"NP{i + 1:04d}" for i in range(len(s_extra))]
+    s_extra = s[keep_mask].copy().reset_index(drop=True)
+    existing_ids = set(p["park_id"].astype(str))
+    new_ids = []
+    seq = 1
+    for _ in range(len(s_extra)):
+        while f"{id_prefix}{seq:04d}" in existing_ids:
+            seq += 1
+        cid = f"{id_prefix}{seq:04d}"
+        new_ids.append(cid)
+        existing_ids.add(cid)
+        seq += 1
+    s_extra["park_id"] = new_ids
     return pd.concat([p, s_extra], ignore_index=True)
 
 
@@ -309,13 +346,12 @@ def standardize_apartments(df: pd.DataFrame, coords_df: pd.DataFrame | None = No
                 out["lat"] = out["lat"].fillna(out["lat_c"])
                 out["lon"] = out["lon"].fillna(out["lon_c"])
                 out = out.drop(columns=["_gu", "lat_c", "lon_c"])
-            # Fallback match by normalized name alone if still missing
-            missing_mask = out["lat"].isna()
-            if missing_mask.any():
+            else:
                 cdf_nm = cdf.drop_duplicates(subset=["_norm_name"])[["_norm_name", "lat_c", "lon_c"]]
-                merged = out.loc[missing_mask, ["_norm_name"]].merge(cdf_nm, on="_norm_name", how="left")
-                out.loc[missing_mask, "lat"] = merged["lat_c"].to_numpy()
-                out.loc[missing_mask, "lon"] = merged["lon_c"].to_numpy()
+                out = out.merge(cdf_nm, on="_norm_name", how="left")
+                out["lat"] = out["lat"].fillna(out["lat_c"])
+                out["lon"] = out["lon"].fillna(out["lon_c"])
+                out = out.drop(columns=["lat_c", "lon_c"])
             out = out.drop(columns=["_norm_name"])
 
     out = out.dropna(subset=["price_manwon", "lat", "lon"])
@@ -406,6 +442,8 @@ def main():
     ap.add_argument("--parks", default=None, help="Raw parks file (CSV/XLSX/JSON)")
     ap.add_argument("--national-parks", default=None,
                     help="Optional National Urban Park Standard CSV (data.go.kr) to merge with Seoul parks")
+    ap.add_argument("--national-with-facilities-only", action="store_true",
+                    help="When merging --national-parks, keep only rows with non-empty facilities text")
     ap.add_argument("--apartments", default=None, help="Raw apartments file (CSV/XLSX/JSON)")
     ap.add_argument("--apartment-coords", default=None, help="Optional apartment coordinates CSV/XLSX")
     ap.add_argument("--hospitals", default=None, help="Raw hospitals file (CSV/XLSX/JSON)")
@@ -427,14 +465,19 @@ def main():
         print(f"\nSaved sample dataset to {args.out_dir}")
         return
 
+    def _load_national_parks(path: str) -> pd.DataFrame:
+        nat = standardize_parks(read_any_table(path), seoul_only=True)
+        if args.national_with_facilities_only:
+            nat = nat[nat["facilities"].fillna("").str.strip() != ""].reset_index(drop=True)
+        return nat
+
     if args.fetch_seoul_all:
         if not args.seoul_api_key:
             raise SystemExit("ERROR: --fetch-seoul-all requires --seoul-api-key or SEOUL_API_KEY env var.")
         print("Fetching SearchParkInfoService...")
         parks = fetch_seoul_parks_api(args.seoul_api_key)
         if args.national_parks:
-            nat = standardize_parks(read_any_table(args.national_parks), seoul_only=True)
-            parks = merge_parks(parks, nat)
+            parks = merge_parks(parks, _load_national_parks(args.national_parks))
         parks.to_csv(os.path.join(args.out_dir, "parks.csv"), index=False, encoding="utf-8-sig")
         print_quality_report("parks.csv", parks)
 
@@ -455,13 +498,13 @@ def main():
     if args.seoul_api_key and not args.parks:
         parks = fetch_seoul_parks_api(args.seoul_api_key)
         if args.national_parks:
-            parks = merge_parks(parks, standardize_parks(read_any_table(args.national_parks), seoul_only=True))
+            parks = merge_parks(parks, _load_national_parks(args.national_parks))
         parks.to_csv(os.path.join(args.out_dir, "parks.csv"), index=False, encoding="utf-8-sig")
         print_quality_report("parks.csv", parks)
     elif args.parks:
         parks = standardize_parks(read_any_table(args.parks))
         if args.national_parks:
-            parks = merge_parks(parks, standardize_parks(read_any_table(args.national_parks), seoul_only=True))
+            parks = merge_parks(parks, _load_national_parks(args.national_parks))
         parks.to_csv(os.path.join(args.out_dir, "parks.csv"), index=False, encoding="utf-8-sig")
         print_quality_report("parks.csv", parks)
 

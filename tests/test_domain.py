@@ -70,6 +70,29 @@ def test_query_parser_rule_extracts_korean_constraints():
     assert pq.hospital_max_dist_m == 10_000.0
     assert pq.require_large_hospital is True
 
+    # Two-character district ("중구") must be parsed accurately
+    pq_jung = QueryParser().parse_rule("서울시 중구 12억 이하 500m 이내 공원 아파트 추천")
+    assert pq_jung.district == "중구"
+    assert pq_jung.max_price_manwon == 120_000
+    assert pq_jung.park_max_dist_m == 500.0
+
+
+def test_pipelines_work_without_hospital_constraint():
+    ds = make_sample_dataset()
+    tables = {"apartments": ds.apartments, "parks": ds.parks, "hospitals": ds.hospitals}
+    pq = QueryParser().parse_rule("관악구 10억 이하 100m 이내 공원 아파트")
+    pq.hospital_max_dist_m = None
+
+    r1 = build_baseline1_keyword(pq, tracker=CostTracker()).run(tables, verbose=False)
+    assert len(r1["score_rank"]) > 0
+    assert "min_hosp_dist_m" not in r1["score_rank"].columns
+
+    t3 = CostTracker()
+    c3 = DeterministicMockClient(t3)
+    r3 = build_optimized(pq, c3, model="small", with_summary=True, tracker=t3).run(tables, verbose=False)
+    assert set(r3["score_rank"]["apt_id"]) == ds.relevant_apt_ids
+    assert r3.output.iloc[0]["answer"] == "추천 요약입니다."
+
 
 def test_keyword_extract_and_filter():
     df = pd.DataFrame([
@@ -90,6 +113,7 @@ def test_keyword_extract_and_filter():
 
 def test_ranking_metrics():
     assert precision_at_k(["A", "B", "C", "D"], {"A", "C"}, k=2) == 0.5
+    assert precision_at_k(["A", "C"], {"A", "C"}, k=5) == 0.4  # divides by k, not len(top_k)
     assert recall_at_k(["A", "B", "C", "D"], {"A", "C"}, k=2) == 0.5
     m = ranking_metrics(["A", "A", "B", "C"], {"A", "C"}, ks=(2, 3))
     assert m["P@2"] == 0.5

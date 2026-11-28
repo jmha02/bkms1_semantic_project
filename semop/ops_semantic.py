@@ -409,3 +409,137 @@ class SemAgg(Operator):
 
     def describe(self):
         return f"SemAgg('{self.instruction}'; model={self.model})"
+
+
+# ===========================================================================
+# RAGFilter (Baseline comparison for Assignment Section 2.2)
+# ===========================================================================
+def _cosine_similarities(query_text: str, doc_texts: list[str],
+                         client: LLMClient | None = None,
+                         embed_model: str | None = None) -> list[float]:
+    """Compute cosine similarity between `query_text` and each doc using Ollama embeddings or TF-IDF."""
+    import numpy as np
+
+    if not doc_texts:
+        return []
+    if embed_model and client is not None and hasattr(client, "embed"):
+        vecs = np.asarray(client.embed([query_text] + doc_texts, model=embed_model), dtype=float)
+        q = vecs[0]
+        D = vecs[1:]
+        q_norm = np.linalg.norm(q) or 1.0
+        d_norms = np.linalg.norm(D, axis=1)
+        d_norms[d_norms == 0] = 1.0
+        return (D @ q / (d_norms * q_norm)).tolist()
+
+    # Lightweight character/word TF-IDF fallback (works offline & in unit tests)
+    from sklearn.feature_extraction.text import TfidfVectorizer
+
+    vec = TfidfVectorizer(analyzer="char_wb", ngram_range=(2, 4))
+    mat = vec.fit_transform([query_text] + doc_texts)
+    sims = (mat[1:] @ mat[0].T).toarray().ravel()
+    return [float(x) for x in sims]
+
+
+class RAGFilter(Operator):
+    """
+    Standard top-k RAG baseline (Assignment Section 2.2):
+      1) Retrieve top-`top_k` rows most similar to `condition` (dense embeddings or TF-IDF)
+      2) Send ONLY those retrieved rows in ONE single LLM call to pick matching indices.
+
+    Demonstrates why RAG struggles on bulk-processing queries:
+      - Fixed `top_k` causes recall collapse when many rows satisfy the condition
+      - Embedding similarity does not reliably handle negation ("급경사가 아니며...")
+    """
+    name = "RAGFilter"
+    semantic = True
+
+    SYSTEM = (
+        "너는 검색된 공원 목록 중 주어진 조건을 만족하는 공원의 id만 골라 JSON으로 답하는 도우미다. "
+        "조건에 맞지 않거나 근거가 부족한 공원은 제외하라."
+    )
+    SCHEMA = {
+        "type": "object",
+        "properties": {"matched_ids": {"type": "array", "items": {"type": "integer"}}},
+        "required": ["matched_ids"],
+    }
+
+    def __init__(self, client: LLMClient, model: str, condition: str, template: str,
+                 top_k: int = 20, embed_model: str | None = None,
+                 keep_all: bool = False, prefix: str = "rag_", num_predict: int = 512):
+        if top_k <= 0:
+            raise ValueError(f"top_k must be > 0, got {top_k}")
+        self.client, self.model = client, model
+        self.condition, self.template = condition, template
+        self.top_k, self.embed_model = top_k, embed_model
+        self.keep_all, self.prefix = keep_all, prefix
+        self.num_predict = num_predict
+        self.cols = _template_cols(template)
+        if not self.cols:
+            raise ValueError(f"template references no columns in braces: {template!r}")
+        self.n_failed = 0
+        self.stats: dict = {}
+
+    def run(self, df: pd.DataFrame) -> pd.DataFrame:
+        check_columns(self.template, df)
+        out = df.reset_index(drop=True).copy()
+        pass_col = f"{self.prefix}pass"
+        ret_col = f"{self.prefix}retrieved"
+        sim_col = f"{self.prefix}sim"
+
+        if len(out) == 0:
+            self.n_failed = 0
+            self.stats = {"rows": 0, "retrieved": 0, "matched": 0}
+            out[pass_col] = pd.Series(dtype=bool)
+            out[ret_col] = pd.Series(dtype=bool)
+            out[sim_col] = pd.Series(dtype="float64")
+            return out
+
+        docs = [_render(self.template, row) for row in out[self.cols].to_dict("records")]
+        sims = _cosine_similarities(self.condition, docs, client=self.client, embed_model=self.embed_model)
+
+        k = min(self.top_k, len(out))
+        top_indices = sorted(range(len(out)), key=lambda i: sims[i], reverse=True)[:k]
+        top_set = set(top_indices)
+
+        # Single LLM call over retrieved top-k documents (standard RAG pattern).
+        # Truncate long narrative descriptions first while preserving trailing facility info.
+        max_snip = min(500, max(160, 10000 // max(k, 1)))
+        snippets = []
+        for idx in top_indices:
+            doc = docs[idx]
+            if len(doc) <= max_snip:
+                text_snip = doc
+            elif "\n주요시설:" in doc:
+                head, fac = doc.split("\n주요시설:", 1)
+                fac_budget = min(len(fac), max(70, max_snip // 2))
+                head_budget = max(40, max_snip - fac_budget - 8)
+                text_snip = f"{head[:head_budget]}...\n주요시설:{fac[:fac_budget]}"
+            else:
+                text_snip = doc[:max_snip]
+            snippets.append(f"[id={idx}]\n{text_snip}")
+        prompt = (
+            f"[조건]\n{self.condition}\n\n"
+            f"[검색된 후보 공원 {k}개]\n" + "\n\n".join(snippets) + "\n\n"
+            "위 후보 공원 중 [조건]을 모두 만족하는 공원의 id 번호만 matched_ids 배열로 반환하라."
+        )
+        r = self.client.chat(
+            prompt, self.model, system=self.SYSTEM, schema=self.SCHEMA,
+            num_predict=self.num_predict,
+        )
+        matched: set[int] = set()
+        if isinstance(r.data, dict) and isinstance(r.data.get("matched_ids"), list):
+            for x in r.data["matched_ids"]:
+                if isinstance(x, int) and not isinstance(x, bool) and x in top_set:
+                    matched.add(x)
+            self.n_failed = 0
+        else:
+            self.n_failed = 1
+
+        self.stats = {"rows": len(out), "retrieved": k, "matched": len(matched)}
+        out[sim_col] = [round(s, 4) for s in sims]
+        out[ret_col] = [i in top_set for i in range(len(out))]
+        out[pass_col] = [i in matched for i in range(len(out))]
+        return out if self.keep_all else out[out[pass_col]].reset_index(drop=True)
+
+    def describe(self):
+        return f"RAGFilter(top_k={self.top_k}, embed={self.embed_model or 'tfidf'}, model={self.model})"

@@ -107,7 +107,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--query", default="서울시 관악구에서 10억 원 이하의 아파트 중 100m 이내에 공원이 있고, 10km 이내에 대형병원이 있는 환경과 근방에 보행환경이 좋은 상권이 있는 아파트를 추천해줘.")
     ap.add_argument("--data-dir", default=None, help="Directory with apartments.csv, parks.csv, hospitals.csv")
-    ap.add_argument("--model", default="gemma4:e2b")
+    ap.add_argument("--model", default="qwen3.5:2b")
     ap.add_argument("--cascade-model", default=None)
     ap.add_argument("--batch-size", type=int, default=1)
     ap.add_argument("--workers", type=int, default=2)

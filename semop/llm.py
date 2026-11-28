@@ -337,6 +337,23 @@ class LLMClient:
             self.cache.set(key, d)
         return resp
 
+    def embed(self, texts: list[str], model: str, batch_size: int = 64) -> list[list[float]]:
+        """Compute dense embeddings via Ollama `/api/embed` in batches."""
+        if not texts:
+            return []
+        sess = self._get_session()
+        url = f"{self.base_url}/api/embed"
+        all_vecs: list[list[float]] = []
+        for i in range(0, len(texts), batch_size):
+            chunk = texts[i:i + batch_size]
+            r = sess.post(url, json={"model": model, "input": chunk}, timeout=self.timeout)
+            r.raise_for_status()
+            vecs = r.json().get("embeddings")
+            if not isinstance(vecs, list) or len(vecs) != len(chunk):
+                raise RuntimeError(f"Unexpected /api/embed response from model={model}")
+            all_vecs.extend(vecs)
+        return all_vecs
+
 
 def parallel_map(fn: Callable[[T], R], items: Iterable[T], max_workers: int = 4) -> list[R | None]:
     """Run `fn(item)` across up to `max_workers` threads, preserving input order.

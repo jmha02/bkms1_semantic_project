@@ -48,7 +48,8 @@ def test_standardize_korean_public_data_schemas():
         {
             "관리번호": "11620-00002",
             "공원명": "관악어린이공원",
-            "소재지도로명주소": "서울특별시 관악구 봉천동",
+            "소재지도로명주소": "",
+            "소재지지번주소": "서울특별시 관악구 봉천동 123",
             "위도": 37.4810,
             "경도": 126.9510,
             "공원구분": "어린이공원",
@@ -95,13 +96,23 @@ def test_standardize_korean_public_data_schemas():
             "X": "195000",
             "Y": "442000",
         },
+        {
+            "MGTNO": "H3",
+            "BPLCNM": "국립중앙의료원",
+            "TRDSTATENM": "영업/정상",
+            "UPTAENM": "종합병원",
+            "RDNWHLADDR": "서울특별시 중구 을지로 245, 국립중앙의료원 (을지로6가)",
+            "X": "200500",
+            "Y": "451900",
+        },
     ])
     h = standardize_hospitals(raw_hosps)
-    assert len(h) == 1
-    assert h.iloc[0]["district"] == "중랑구"
-    assert bool(h.iloc[0]["is_large"]) is True
-    assert 37.55 < h.iloc[0]["lat"] < 37.65
-    assert 127.05 < h.iloc[0]["lon"] < 127.15
+    assert len(h) == 2
+    assert set(h["district"]) == {"중랑구", "중구"}
+    h1 = h[h["hosp_id"] == "H1"].iloc[0]
+    assert bool(h1["is_large"]) is True
+    assert 37.55 < h1["lat"] < 37.65
+    assert 127.05 < h1["lon"] < 127.15
 
 
 def test_run_experiments_mock_generates_tables_errors_and_plots(tmp_path):
@@ -139,3 +150,29 @@ def test_merge_parks_and_gt_handles_overlapping_text_columns():
     merged = _merge_parks_and_gt(parks, gt)
     assert {"name", "description", "facilities", "suitable"}.issubset(merged.columns)
     assert "name_x" not in merged.columns
+    # Must NOT leak extracted GT columns into Exp 2 filter evaluation
+    for leaked in ("has_water", "has_walking_trail", "has_rest_area", "slope_level", "senior_friendly"):
+        assert leaked not in merged.columns
+
+
+def test_exp1_extraction_handles_mixed_park_id_dtypes():
+    from scripts.run_experiments import run_exp1_extraction
+
+    parks = pd.DataFrame([{
+        "park_id": 1,
+        "name": "도림천 수변공원",
+        "description": "평지 무장애 수변 산책로와 벤치가 있음",
+        "facilities": "산책로, 벤치",
+    }])
+    gt = pd.DataFrame([{
+        "park_id": "1",
+        "has_water": True,
+        "has_walking_trail": True,
+        "has_rest_area": True,
+        "slope_level": "평지",
+        "senior_friendly": True,
+        "suitable": True,
+    }])
+    res = run_exp1_extraction(parks, gt, "small", "small", batch_sizes=[1], workers=1, mock=True)
+    assert len(res) >= 2
+    assert res.loc[res["method"] == "KeywordExtract", "macro_avg"].iloc[0] == 1.0

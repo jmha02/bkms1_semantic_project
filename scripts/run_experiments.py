@@ -55,6 +55,8 @@ from semop import (
     ranking_metrics,
 )
 
+from semop.domain import DEFAULT_PARK_TEMPLATE
+
 EXTRACT_FIELDS = ["has_water", "has_walking_trail", "has_rest_area", "slope_level", "senior_friendly"]
 V1_BASIC_FIELDS = [
     Field("has_water", "boolean", "수변 환경 존재 여부"),
@@ -163,7 +165,11 @@ def _make_client(tracker: CostTracker, mock: bool, small_model: str,
 def run_exp1_extraction(parks: pd.DataFrame, gt: pd.DataFrame,
                         small_model: str, large_model: str,
                         batch_sizes: list[int], workers: int, mock: bool) -> pd.DataFrame:
-    eval_parks = parks[parks["park_id"].isin(set(gt["park_id"]))].reset_index(drop=True)
+    parks_str = parks.copy()
+    gt_str = gt.copy()
+    parks_str["park_id"] = parks_str["park_id"].astype(str)
+    gt_str["park_id"] = gt_str["park_id"].astype(str)
+    eval_parks = parks_str[parks_str["park_id"].isin(set(gt_str["park_id"]))].reset_index(drop=True)
     rows = []
 
     # Keyword baseline
@@ -184,7 +190,7 @@ def run_exp1_extraction(parks: pd.DataFrame, gt: pd.DataFrame,
             ])
         },
     ).run(eval_parks)
-    kw_acc = field_accuracy(kw_out, gt, EXTRACT_FIELDS, id_col="park_id")
+    kw_acc = field_accuracy(kw_out, gt_str, EXTRACT_FIELDS, id_col="park_id")
     rows.append({
         "method": "KeywordExtract",
         "model": "rule",
@@ -218,7 +224,7 @@ def run_exp1_extraction(parks: pd.DataFrame, gt: pd.DataFrame,
         with tracker.scope(label):
             out = op.run(eval_parks)
         wall = round(time.perf_counter() - t0, 2)
-        acc = field_accuracy(out, gt, EXTRACT_FIELDS, id_col="park_id")
+        acc = field_accuracy(out, gt_str, EXTRACT_FIELDS, id_col="park_id")
         s = tracker.summary()[0] if tracker.summary() else {"llm_calls": 0, "total_tokens": 0, "failures": 0}
         rows.append({
             "method": label,
@@ -236,9 +242,9 @@ def run_exp1_extraction(parks: pd.DataFrame, gt: pd.DataFrame,
 
 
 def _merge_parks_and_gt(parks: pd.DataFrame, gt: pd.DataFrame) -> pd.DataFrame:
-    """Merge `parks` with only the label columns of `gt` to avoid `_x`/`_y` suffix collisions."""
-    label_cols = [c for c in (*EXTRACT_FIELDS, "suitable") if c in gt.columns]
-    gt_sub = gt[["park_id", *label_cols]].copy()
+    """Merge `parks` with only the target `suitable` label (no extracted GT columns to prevent leakage)."""
+    gt_cols = ["park_id"] + (["suitable"] if "suitable" in gt.columns else [])
+    gt_sub = gt[gt_cols].copy()
     p = parks.copy()
     p["park_id"] = p["park_id"].astype(str)
     gt_sub["park_id"] = gt_sub["park_id"].astype(str)
@@ -247,7 +253,7 @@ def _merge_parks_and_gt(parks: pd.DataFrame, gt: pd.DataFrame) -> pd.DataFrame:
 
 def collect_filter_errors(parks: pd.DataFrame, gt: pd.DataFrame, condition: str,
                           small_model: str, workers: int, mock: bool) -> pd.DataFrame:
-    """Export concrete FP/FN examples comparing KeywordFilter vs SemSuitabilityFilter for error analysis."""
+    """Export concrete FP/FN examples comparing KeywordFilter vs SemSuitabilityFilter (raw text only)."""
     eval_df = _merge_parks_and_gt(parks, gt)
     kw = KeywordFilter(
         columns=["name", "description", "facilities"],
@@ -258,6 +264,7 @@ def collect_filter_errors(parks: pd.DataFrame, gt: pd.DataFrame, condition: str,
     client = _make_client(tracker, mock=mock, small_model=small_model)
     sem = SemSuitabilityFilter(
         client, model=small_model, condition=condition,
+        template=DEFAULT_PARK_TEMPLATE,
         dedup=False, max_workers=workers, keep_all=True,
     ).run(eval_df)
 
@@ -316,6 +323,7 @@ def run_exp2_cascade(parks: pd.DataFrame, gt: pd.DataFrame, condition: str,
         client = _make_client(tracker, mock=mock, small_model=small_model)
         op = SemSuitabilityFilter(
             client, model=model, condition=condition,
+            template=DEFAULT_PARK_TEMPLATE,
             cascade_model=cascade, lo=lo, hi=hi,
             dedup=False, max_workers=workers, keep_all=True,
         )
@@ -403,7 +411,7 @@ def run_exp3_pipelines(tables: dict[str, pd.DataFrame], relevant_ids: set[str] |
         p4 = build_optimized(
             pq, c4, model=small_model,
             cascade_model=large_model if large_model != small_model else None,
-            max_workers=workers, with_summary=True, tracker=t4,
+            max_workers=workers, with_summary=False, tracker=t4,
         )
         r4_cold = p4.run(tables, verbose=False)
         _record("Optimized_Cascade_Cold", r4_cold, scale)
@@ -452,17 +460,27 @@ def save_plots(exp1: pd.DataFrame, exp2: pd.DataFrame, exp3: pd.DataFrame, out_d
     plt.close(fig)
     saved.append(p1)
 
-    # Fig 2: Filter / Cascade Pareto (Tokens vs F1)
-    fig, ax = plt.subplots(figsize=(7.5, 4.5))
-    ax.scatter(exp2["total_tokens"], exp2["f1"], s=80, color="#2f855a", zorder=3)
-    for _, row in exp2.iterrows():
-        ax.annotate(row["method"], (row["total_tokens"], row["f1"]),
-                    textcoords="offset points", xytext=(6, 4), fontsize=8)
+    # Fig 2: Filter / Cascade Pareto (Wall Time & Tokens vs F1)
+    fig, ax = plt.subplots(figsize=(8.6, 4.8))
+    ax.scatter(exp2["total_tokens"], exp2["f1"], s=85, color="#2f855a", zorder=3)
+    offsets = [(8, 6), (8, 10), (-15, 12), (-15, -18), (-85, -18), (8, -16)]
+    for idx, (_, row) in enumerate(exp2.iterrows()):
+        dx, dy = offsets[idx % len(offsets)]
+        ax.annotate(
+            f"{row['method']} ({row['f1']:.3f})",
+            (row["total_tokens"], row["f1"]),
+            textcoords="offset points",
+            xytext=(dx, dy),
+            fontsize=8,
+            arrowprops={"arrowstyle": "-", "color": "#888888", "lw": 0.6},
+        )
+    max_tok = max(float(exp2["total_tokens"].max()), 1.0)
+    ax.set_xlim(-max_tok * 0.06, max_tok * 1.18)
     ax.set_xlabel("Total Tokens")
     ax.set_ylabel("F1-Score")
-    ax.set_ylim(0, 1.1)
+    ax.set_ylim(0.5, 1.05)
     ax.grid(True, linestyle="--", alpha=0.4)
-    ax.set_title("Exp 2: SemFilter & Model Cascade (Cost vs F1)")
+    ax.set_title("Exp 2: SemFilter & Model Cascade (Tokens vs F1)")
     fig.tight_layout()
     p2 = os.path.join(out_dir, "fig2_cascade_pareto.png")
     fig.savefig(p2, dpi=150)
@@ -538,8 +556,8 @@ def main():
     ap.add_argument("--query", default=DEFAULT_QUERY, help="Target natural-language apartment query")
     ap.add_argument("--condition", default=DEFAULT_CONDITION, help="Qualitative park suitability condition")
     ap.add_argument("--out-dir", default="results/latest")
-    ap.add_argument("--small-model", default="gemma4:e2b")
-    ap.add_argument("--large-model", default="gemma4:e4b")
+    ap.add_argument("--small-model", default="qwen3.5:2b")
+    ap.add_argument("--large-model", default="qwen3.5:9b")
     ap.add_argument("--batch-sizes", default="1,2,4", help="Comma-separated batch sizes for Exp 1")
     ap.add_argument("--workers", type=int, default=2)
     ap.add_argument("--extrapolate-parks", type=int, default=500)

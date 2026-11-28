@@ -15,8 +15,18 @@ from dataclasses import dataclass
 
 from .llm import TRACKER, CostTracker, LLMClient
 from .ops_relational import GroupAgg, KeywordExtract, KeywordFilter, ScoreRank, SpatialJoin, SQLFilter
-from .ops_semantic import Field, SemAgg, SemExtract, SemFilter
+from .ops_semantic import Field, RAGFilter, SemAgg, SemExtract, SemFilter
 from .pipeline import Pipeline
+
+
+SEOUL_DISTRICTS: tuple[str, ...] = (
+    "강남구", "강동구", "강북구", "강서구", "관악구", "광진구", "구로구", "금천구",
+    "노원구", "도봉구", "동대문구", "동작구", "마포구", "서대문구", "서초구", "성동구",
+    "성북구", "송파구", "양천구", "영등포구", "용산구", "은평구", "종로구", "중구", "중랑구",
+)
+_SEOUL_GU_RE = re.compile(
+    "(?:" + "|".join(sorted(SEOUL_DISTRICTS, key=len, reverse=True)) + ")"
+)
 
 
 # ---------------------------------------------------------------------------
@@ -66,9 +76,9 @@ class QueryParser:
     def parse_rule(query: str) -> ParsedQuery:
         pq = ParsedQuery(raw_query=query)
 
-        m_gu = re.search(r"([가-힣]{2,4}구)", query)
+        m_gu = _SEOUL_GU_RE.search(query) or re.search(r"(?:^|[\s시])([가-힣]{1,4}구)(?=[\s에서의를,]|$)", query)
         if m_gu:
-            pq.district = m_gu.group(1)
+            pq.district = m_gu.group(1) if m_gu.lastindex else m_gu.group(0)
 
         m_price = re.search(r"(\d+(?:\.\d+)?)\s*억", query)
         if m_price:
@@ -248,20 +258,22 @@ def _add_hospital_steps(p: Pipeline, pq: ParsedQuery, apt_step: str) -> str:
 
 
 def _add_final_rank_steps(p: Pipeline, park_join_step: str, top_k: int = 10) -> None:
-    p.add(
-        "agg_apartments",
-        lambda ctx: GroupAgg(
+    def _agg_apts(ctx):
+        df = ctx[park_join_step]
+        aggs = {
+            "suitable_parks": ("park_park_id", "nunique"),
+            "min_park_dist_m": ("dist_m", "min"),
+            "water_parks": ("park_has_water", "sum"),
+            "senior_parks": ("park_senior_friendly", "sum"),
+        }
+        if "min_hosp_dist_m" in df.columns:
+            aggs["min_hosp_dist_m"] = ("min_hosp_dist_m", "min")
+        return GroupAgg(
             by=["apt_id", "apt_name", "district", "price_manwon", "area_m2"],
-            aggs={
-                "suitable_parks": ("park_park_id", "nunique"),
-                "min_park_dist_m": ("dist_m", "min"),
-                "min_hosp_dist_m": ("min_hosp_dist_m", "min"),
-                "water_parks": ("park_has_water", "sum"),
-                "senior_parks": ("park_senior_friendly", "sum"),
-            },
-        ).run(ctx[park_join_step]),
-        inputs=park_join_step,
-    )
+            aggs=aggs,
+        ).run(df)
+
+    p.add("agg_apartments", _agg_apts, inputs=park_join_step)
     p.add(
         "score_rank",
         lambda ctx: ScoreRank(
@@ -418,19 +430,102 @@ def build_optimized(pq: ParsedQuery, client: LLMClient, model: str,
     _add_final_rank_steps(p, "sem_filter_matched_parks", top_k=top_k)
 
     if with_summary:
-        p.add(
-            "sem_summary",
-            lambda ctx: SemAgg(
+        def _run_summary(ctx):
+            rank_df = ctx["score_rank"].copy()
+            if "price_manwon" in rank_df.columns:
+                rank_df["price_eok"] = (rank_df["price_manwon"] / 10_000.0).round(2)
+            hosp_part = ", 최근접대형병원={min_hosp_dist_m}m" if "min_hosp_dist_m" in rank_df.columns else ""
+            tpl = (
+                "아파트={apt_name} ({district}), 가격={price_eok}억원, "
+                "적합공원={suitable_parks}개 (수변={water_parks}, 고령자친화={senior_parks}), "
+                f"최근접공원={{min_park_dist_m}}m{hosp_part}, 점수={{score}}"
+            )
+            return SemAgg(
                 client,
                 model=summary_model or cascade_model or model,
-                instruction="추천된 상위 아파트들의 가격, 공원/병원 접근성, 수변·고령자 친화 공원 특징을 비교해 3문장 이내로 추천 요약을 작성하라.",
-                template=(
-                    "아파트={apt_name} ({district}), 가격={price_manwon}만원, "
-                    "적합공원={suitable_parks}개 (수변={water_parks}, 고령자친화={senior_parks}), "
-                    "최근접공원={min_park_dist_m}m, 최근접대형병원={min_hosp_dist_m}m, 점수={score}"
-                ),
-            ).run(ctx["score_rank"]),
+                instruction="추천된 상위 아파트들의 가격(억원), 공원/병원 접근성, 수변·고령자 친화 공원 특징을 비교해 3문장 이내로 추천 요약을 작성하라.",
+                template=tpl,
+            ).run(rank_df)
+
+        p.add("sem_summary", _run_summary, semantic=True, inputs="score_rank")
+    return p
+
+
+def build_baseline_rag(pq: ParsedQuery, client: LLMClient, model: str,
+                       embed_model: str | None = None, top_k_retrieve: int = 20,
+                       pushdown: bool = False, top_k: int = 10,
+                       tracker: CostTracker = TRACKER) -> Pipeline:
+    """
+    RAG Baseline (Assignment Section 2.2):
+      - `pushdown=False` (Global RAG): retrieves `top_k_retrieve` parks across ALL parks
+        via vector similarity, filters them in ONE LLM call, then joins with apartments.
+      - `pushdown=True` (Pushdown RAG): filters/joins apartments first, then retrieves
+        `top_k_retrieve` unique nearby parks and judges them in ONE LLM call.
+
+    Because RAG produces no per-row structured attributes (`has_water`, `senior_friendly`),
+    those bonus columns default to 0 during ranking.
+    """
+    name = f"Baseline_RAG_{'Pushdown' if pushdown else 'Global'}_k{top_k_retrieve}"
+    p = Pipeline(name, tracker=tracker)
+
+    def _add_zero_attrs(df):
+        out = df.copy()
+        if "park_has_water" not in out.columns:
+            out["park_has_water"] = 0
+        if "park_senior_friendly" not in out.columns:
+            out["park_senior_friendly"] = 0
+        return out
+
+    if not pushdown:
+        p.add(
+            "rag_filter_all_parks",
+            lambda ctx: RAGFilter(
+                client, model=model, condition=pq.semantic_condition,
+                template=DEFAULT_PARK_TEMPLATE,
+                top_k=top_k_retrieve, embed_model=embed_model,
+            ).run(ctx["parks"]),
             semantic=True,
-            inputs="score_rank",
+            inputs="parks",
         )
+        p.add("sql_apartments", lambda ctx: SQLFilter(_apt_where_clause(pq)).run(ctx["apartments"]),
+              inputs="apartments")
+        apt_ready = _add_hospital_steps(p, pq, "sql_apartments")
+        p.add(
+            "join_parks",
+            lambda ctx: _add_zero_attrs(
+                SpatialJoin(pq.park_max_dist_m, right_prefix="park_").run(
+                    ctx[apt_ready], ctx["rag_filter_all_parks"]
+                )
+            ),
+            inputs=[apt_ready, "rag_filter_all_parks"],
+        )
+        _add_final_rank_steps(p, "join_parks", top_k=top_k)
+    else:
+        p.add("sql_apartments", lambda ctx: SQLFilter(_apt_where_clause(pq)).run(ctx["apartments"]),
+              inputs="apartments")
+        apt_ready = _add_hospital_steps(p, pq, "sql_apartments")
+        p.add(
+            "join_parks",
+            lambda ctx: SpatialJoin(pq.park_max_dist_m, right_prefix="park_").run(ctx[apt_ready], ctx["parks"]),
+            inputs=[apt_ready, "parks"],
+        )
+
+        def _rag_on_unique_parks(ctx):
+            jp = ctx["join_parks"]
+            if len(jp) == 0:
+                return _add_zero_attrs(jp)
+            uniq_parks = jp[["park_park_id", "park_name", "park_description", "park_facilities"]].drop_duplicates(
+                subset=["park_park_id"]
+            ).reset_index(drop=True)
+            matched_parks = RAGFilter(
+                client, model=model, condition=pq.semantic_condition,
+                template="공원명: {park_name}\n설명: {park_description}\n주요시설: {park_facilities}",
+                top_k=top_k_retrieve, embed_model=embed_model,
+            ).run(uniq_parks)
+            keep_ids = set(matched_parks["park_park_id"])
+            return _add_zero_attrs(jp[jp["park_park_id"].isin(keep_ids)].reset_index(drop=True))
+
+        p.add("rag_filter_matched_parks", _rag_on_unique_parks, semantic=True, inputs="join_parks")
+        _add_final_rank_steps(p, "rag_filter_matched_parks", top_k=top_k)
+
     return p

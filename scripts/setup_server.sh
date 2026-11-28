@@ -3,8 +3,8 @@
 # Usage: bash scripts/setup_server.sh [small_model] [large_model]
 set -euo pipefail
 
-SMALL_MODEL="${1:-gemma4:e2b}"
-LARGE_MODEL="${2:-gemma4:e4b}"
+SMALL_MODEL="${1:-qwen3.5:2b}"
+LARGE_MODEL="${2:-qwen3.5:9b}"
 
 echo "==> 1. Installing Python package with experiment & dev dependencies"
 pip install -e ".[experiments,dev]"

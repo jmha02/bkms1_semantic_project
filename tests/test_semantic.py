@@ -4,6 +4,7 @@ import pytest
 from semop.llm import CostTracker, FatalLLMError, LLMResponse
 from semop.ops_semantic import (
     Field,
+    RAGFilter,
     SemAgg,
     SemExtract,
     SemFilter,
@@ -174,3 +175,22 @@ def test_sem_agg_structured_unstructured_and_empty():
     empty_res = agg_text.run(df.iloc[0:0])
     assert empty_res.iloc[0]["answer"] is None
     assert empty_res.iloc[0]["sources"] == []
+
+
+def test_rag_filter_retrieves_top_k_and_calls_llm_once():
+    def handler(prompt, model, schema, logprobs):
+        assert "[id=0]" in prompt
+        return LLMResponse('{"matched_ids": [0, 999]}', {"matched_ids": [0, 999]}, 20, 5, 0.05, False)
+
+    client = StubClient(handler)
+    df = pd.DataFrame([
+        {"name": "도림천 수변공원", "desc": "평탄한 수변 산책로와 쉼터"},
+        {"name": "어린이놀이터", "desc": "그네와 미끄럼틀"},
+        {"name": "산악등산로", "desc": "급경사 암반 계단"},
+    ])
+    op = RAGFilter(client, model="m", condition="수변 산책로 쉼터", template="{name}: {desc}", top_k=2, keep_all=True)
+    out = op.run(df)
+    assert len(client.calls) == 1
+    assert op.stats == {"rows": 3, "retrieved": 2, "matched": 1}
+    assert list(out["rag_pass"]) == [True, False, False]
+    assert int(out["rag_retrieved"].sum()) == 2

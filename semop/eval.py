@@ -83,14 +83,14 @@ def field_accuracy(pred_df: pd.DataFrame, truth_df: pd.DataFrame,
 
 
 def precision_at_k(ranked_ids: Iterable, relevant_ids: set, k: int) -> float:
-    """Fraction of the top-k unique ranked items that are in `relevant_ids`."""
+    """Standard IR Precision@K: hits among the top-k unique ranked items divided by k."""
     if k <= 0:
         return 0.0
     top_k = list(dict.fromkeys(ranked_ids))[:k]
     if not top_k:
         return 0.0
     hits = sum(1 for item in top_k if item in relevant_ids)
-    return hits / len(top_k)
+    return hits / k
 
 
 def recall_at_k(ranked_ids: Iterable, relevant_ids: set, k: int) -> float:
