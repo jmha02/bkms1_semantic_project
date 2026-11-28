@@ -35,6 +35,7 @@ import pandas as pd
 
 from semop import (
     CostTracker,
+    Field,
     KeywordExtract,
     KeywordFilter,
     LLMClient,
@@ -42,6 +43,8 @@ from semop import (
     QueryParser,
     SemParkFeatureExtract,
     SemSuitabilityFilter,
+    SpatialJoin,
+    SQLFilter,
     build_baseline1_keyword,
     build_baseline2_unoptimized,
     build_optimized,
@@ -53,11 +56,21 @@ from semop import (
 )
 
 EXTRACT_FIELDS = ["has_water", "has_walking_trail", "has_rest_area", "slope_level", "senior_friendly"]
+V1_BASIC_FIELDS = [
+    Field("has_water", "boolean", "수변 환경 존재 여부"),
+    Field("has_walking_trail", "boolean", "산책로 존재 여부"),
+    Field("has_rest_area", "boolean", "휴식공간 존재 여부"),
+    Field("slope_level", "string", "경사 수준", enum=["평지", "완만", "급경사", "정보없음"]),
+    Field("senior_friendly", "boolean", "고령자 친화 여부"),
+]
 DEFAULT_QUERY = (
     "서울시 관악구에서 10억 원 이하의 아파트 중 100m 이내에 공원이 있고, "
     "10km 이내에 대형병원이 있는 환경과 근방에 보행환경이 좋은 상권이 있는 아파트를 추천해줘."
 )
-DEFAULT_CONDITION = "수변 또는 산책로와 휴식공간이 있고 경사가 완만하여 고령자도 쾌적하게 산책하기 적합한 공원이다."
+DEFAULT_CONDITION = (
+    "산악·등산 위주의 급경사 공원이 아니며, 수변 환경이나 산책로·광장·휴식공간이 갖춰져 "
+    "고령자도 무리 없이 일상적으로 산책하고 휴식하기 적합한 공원이다."
+)
 
 
 # ---------------------------------------------------------------------------
@@ -184,14 +197,23 @@ def run_exp1_extraction(parks: pd.DataFrame, gt: pd.DataFrame,
         "wall_s": round(time.perf_counter() - t0, 2),
     })
 
-    configs = [(f"SemExtract({small_model}, bs={bs})", small_model, bs) for bs in batch_sizes]
+    # Prompt ablation (v1 naive fields & instruction vs v2 domain-calibrated fields & instruction) + batch sizes
+    configs: list[tuple[str, str, int, list[Field] | None, str | None]] = [
+        (f"SemExtract_v1_basic({small_model})", small_model, 1, V1_BASIC_FIELDS, "다음 텍스트에서 속성을 추출하라."),
+    ]
+    for bs in batch_sizes:
+        configs.append((f"SemExtract_v2({small_model}, bs={bs})", small_model, bs, None, None))
     if large_model and large_model != small_model:
-        configs.append((f"SemExtract({large_model}, bs=1)", large_model, 1))
+        configs.append((f"SemExtract_v2({large_model}, bs=1)", large_model, 1, None, None))
 
-    for label, model, bs in configs:
+    for label, model, bs, custom_fields, custom_instr in configs:
         tracker = CostTracker()
         client = _make_client(tracker, mock=mock, small_model=small_model)
-        op = SemParkFeatureExtract(client, model=model, dedup=False, batch_size=bs, max_workers=workers)
+        op = SemParkFeatureExtract(
+            client, model=model, fields=custom_fields, dedup=False, batch_size=bs, max_workers=workers
+        )
+        if custom_instr is not None:
+            op.instruction = custom_instr
         t0 = time.perf_counter()
         with tracker.scope(label):
             out = op.run(eval_parks)
@@ -213,13 +235,48 @@ def run_exp1_extraction(parks: pd.DataFrame, gt: pd.DataFrame,
     return pd.DataFrame(rows)
 
 
+def _merge_parks_and_gt(parks: pd.DataFrame, gt: pd.DataFrame) -> pd.DataFrame:
+    """Merge `parks` with only the label columns of `gt` to avoid `_x`/`_y` suffix collisions."""
+    label_cols = [c for c in (*EXTRACT_FIELDS, "suitable") if c in gt.columns]
+    gt_sub = gt[["park_id", *label_cols]].copy()
+    p = parks.copy()
+    p["park_id"] = p["park_id"].astype(str)
+    gt_sub["park_id"] = gt_sub["park_id"].astype(str)
+    return p.merge(gt_sub, on="park_id", how="inner")
+
+
+def collect_filter_errors(parks: pd.DataFrame, gt: pd.DataFrame, condition: str,
+                          small_model: str, workers: int, mock: bool) -> pd.DataFrame:
+    """Export concrete FP/FN examples comparing KeywordFilter vs SemSuitabilityFilter for error analysis."""
+    eval_df = _merge_parks_and_gt(parks, gt)
+    kw = KeywordFilter(
+        columns=["name", "description", "facilities"],
+        keywords=["산책로", "수변", "보행로", "쉼터", "데크길"],
+        mode="any", keep_all=True,
+    ).run(eval_df)
+    tracker = CostTracker()
+    client = _make_client(tracker, mock=mock, small_model=small_model)
+    sem = SemSuitabilityFilter(
+        client, model=small_model, condition=condition,
+        dedup=False, max_workers=workers, keep_all=True,
+    ).run(eval_df)
+
+    merged = eval_df[["park_id", "name", "district", "description", "suitable"]].copy()
+    merged["kw_pass"] = kw["kw_pass"].to_numpy()
+    merged["sem_pass"] = sem["sem_pass"].to_numpy()
+    merged["sem_p_true"] = sem["sem_p_true"].to_numpy()
+    merged["kw_error"] = merged["kw_pass"] != merged["suitable"]
+    merged["sem_error"] = merged["sem_pass"] != merged["suitable"]
+    return merged[merged["kw_error"] | merged["sem_error"]].reset_index(drop=True)
+
+
 # ---------------------------------------------------------------------------
 # Experiment 2: Filter Accuracy & Model Cascade Sweep
 # ---------------------------------------------------------------------------
 def run_exp2_cascade(parks: pd.DataFrame, gt: pd.DataFrame, condition: str,
                      small_model: str, large_model: str,
                      thresholds: list[tuple[float, float]], workers: int, mock: bool) -> pd.DataFrame:
-    eval_df = parks.merge(gt, on="park_id", how="inner")
+    eval_df = _merge_parks_and_gt(parks, gt)
     truth_mask = eval_df["suitable"].astype(bool).tolist()
     rows = []
 
@@ -289,9 +346,10 @@ def run_exp2_cascade(parks: pd.DataFrame, gt: pd.DataFrame, condition: str,
 # Experiment 3: End-to-End Pipelines + Full-Scale Cost Extrapolation
 # ---------------------------------------------------------------------------
 def run_exp3_pipelines(tables: dict[str, pd.DataFrame], relevant_ids: set[str] | None,
-                       query: str, small_model: str, large_model: str,
+                       query: str, condition: str, small_model: str, large_model: str,
                        workers: int, mock: bool, extrapolate_parks: int = 500) -> pd.DataFrame:
     pq = QueryParser().parse_rule(query)
+    pq.semantic_condition = condition
     n_parks = max(len(tables["parks"]), 1)
     scale = extrapolate_parks / n_parks
     rows = []
@@ -454,10 +512,31 @@ def _df_to_markdown(df: pd.DataFrame) -> str:
     return "\n".join(lines)
 
 
+def _compute_relevant_apts(tables: dict[str, pd.DataFrame], gt: pd.DataFrame, query: str) -> set[str]:
+    """Derive exact ground-truth relevant apartment IDs using SQL/Spatial filters + ground-truth park labels."""
+    pq = QueryParser().parse_rule(query)
+    clauses = []
+    if pq.district:
+        clauses.append(f"district = '{pq.district.replace(chr(39), chr(39) * 2)}'")
+    if pq.max_price_manwon is not None:
+        clauses.append(f"price_manwon <= {int(pq.max_price_manwon)}")
+    apts = SQLFilter(" AND ".join(clauses) if clauses else "1 = 1").run(tables["apartments"])
+    if pq.hospital_max_dist_m is not None:
+        hosps = SQLFilter("is_large = true").run(tables["hospitals"]) if pq.require_large_hospital else tables["hospitals"]
+        jh = SpatialJoin(pq.hospital_max_dist_m, right_prefix="hosp_").run(apts, hosps)
+        apts = apts[apts["apt_id"].isin(set(jh["apt_id"]))].reset_index(drop=True)
+    good_park_ids = set(gt[gt["suitable"].astype(bool)]["park_id"].astype(str))
+    good_parks = tables["parks"][tables["parks"]["park_id"].astype(str).isin(good_park_ids)]
+    jp = SpatialJoin(pq.park_max_dist_m, right_prefix="park_").run(apts, good_parks)
+    return set(jp["apt_id"])
+
+
 def main():
     ap = argparse.ArgumentParser(description="Run BKMS1 Assignment 3 R4/R5 experiments.")
     ap.add_argument("--data-dir", default=None, help="Directory containing apartments/parks/hospitals CSVs")
     ap.add_argument("--ground-truth", default=None, help="Path to park_ground_truth.csv")
+    ap.add_argument("--query", default=DEFAULT_QUERY, help="Target natural-language apartment query")
+    ap.add_argument("--condition", default=DEFAULT_CONDITION, help="Qualitative park suitability condition")
     ap.add_argument("--out-dir", default="results/latest")
     ap.add_argument("--small-model", default="gemma4:e2b")
     ap.add_argument("--large-model", default="gemma4:e4b")
@@ -474,7 +553,7 @@ def main():
         tables = load_tables(args.data_dir)
         gt_path = args.ground_truth or os.path.join(args.data_dir, "park_ground_truth.csv")
         gt = pd.read_csv(gt_path) if os.path.exists(gt_path) else None
-        relevant_ids = None
+        relevant_ids = _compute_relevant_apts(tables, gt, args.query) if gt is not None else None
     else:
         ds = make_sample_dataset()
         tables = {"apartments": ds.apartments, "parks": ds.parks, "hospitals": ds.hospitals}
@@ -485,23 +564,31 @@ def main():
         tables["parks"], gt, args.small_model, args.large_model,
         batch_sizes=batch_sizes, workers=args.workers, mock=args.mock,
     ) if gt is not None else pd.DataFrame()
+    if len(exp1):
+        exp1.to_csv(os.path.join(args.out_dir, "exp1_extraction.csv"), index=False)
+        print("Saved exp1_extraction.csv", flush=True)
 
     thresholds = [(0.3, 0.7), (0.2, 0.8), (0.1, 0.9)]
     exp2 = run_exp2_cascade(
-        tables["parks"], gt, DEFAULT_CONDITION, args.small_model, args.large_model,
+        tables["parks"], gt, args.condition, args.small_model, args.large_model,
         thresholds=thresholds, workers=args.workers, mock=args.mock,
     ) if gt is not None else pd.DataFrame()
-
-    exp3 = run_exp3_pipelines(
-        tables, relevant_ids, DEFAULT_QUERY, args.small_model, args.large_model,
-        workers=args.workers, mock=args.mock, extrapolate_parks=args.extrapolate_parks,
-    )
-
-    if len(exp1):
-        exp1.to_csv(os.path.join(args.out_dir, "exp1_extraction.csv"), index=False)
     if len(exp2):
         exp2.to_csv(os.path.join(args.out_dir, "exp2_cascade.csv"), index=False)
+        print("Saved exp2_cascade.csv", flush=True)
+
+    exp3 = run_exp3_pipelines(
+        tables, relevant_ids, args.query, args.condition, args.small_model, args.large_model,
+        workers=args.workers, mock=args.mock, extrapolate_parks=args.extrapolate_parks,
+    )
     exp3.to_csv(os.path.join(args.out_dir, "exp3_pipelines.csv"), index=False)
+    print("Saved exp3_pipelines.csv", flush=True)
+
+    err_df = collect_filter_errors(
+        tables["parks"], gt, args.condition, args.small_model, workers=args.workers, mock=args.mock
+    ) if gt is not None else pd.DataFrame()
+    if len(err_df):
+        err_df.to_csv(os.path.join(args.out_dir, "error_cases.csv"), index=False, encoding="utf-8-sig")
 
     plots = save_plots(exp1, exp2, exp3, args.out_dir) if (len(exp1) and len(exp2)) else []
 

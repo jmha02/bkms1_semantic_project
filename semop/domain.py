@@ -13,8 +13,6 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-import pandas as pd
-
 from .llm import TRACKER, CostTracker, LLMClient
 from .ops_relational import GroupAgg, KeywordExtract, KeywordFilter, ScoreRank, SpatialJoin, SQLFilter
 from .ops_semantic import Field, SemAgg, SemExtract, SemFilter
@@ -136,11 +134,18 @@ class QueryParser:
 # Domain Semantic Operators (Proposal Section 3.2)
 # ---------------------------------------------------------------------------
 PARK_FIELDS: list[Field] = [
-    Field("has_water", "boolean", "하천, 연못, 호수, 수변 산책로 등 이용 가능한 수변 환경이 있는지 여부"),
-    Field("has_walking_trail", "boolean", "실제로 이용 가능한 산책로, 보행로 또는 둘레길이 있는지 여부"),
-    Field("has_rest_area", "boolean", "벤치, 정자, 쉼터, 휴게시설 등 휴식 공간이 있는지 여부"),
-    Field("slope_level", "string", "보행로 경사 수준", enum=["평지", "완만", "급경사", "정보없음"]),
-    Field("senior_friendly", "boolean", "계단이 적고 경사가 완만하거나 무장애길 등이 있어 고령자 산책에 적합한지 여부"),
+    Field("has_water", "boolean", "하천, 한강, 연못, 호수, 분수, 계곡, 수변 산책로 등 물/수변 요소가 있는지 여부"),
+    Field("has_walking_trail", "boolean", "산책로, 보행로, 둘레길, 데크길, 순환로, 숲길 등 걷기 좋은 길이 있는지 여부 (폐쇄/공사중이면 false)"),
+    Field("has_rest_area", "boolean", "벤치, 정자, 쉼터, 광장, 잔디마당, 휴게/편의시설 등 휴식 공간이 있는지 여부"),
+    Field(
+        "slope_level", "string",
+        "지형·경사 수준: 산악·등산로·해발고도/정상/급경사/암반 계단 위주면 '급경사', 구릉·야산·언덕·완만한 숲길이면 '완만', 하천/한강/호수변·도심 평지·광장형이면 '평지', 판단 근거가 전혀 없으면 '정보없음'",
+        enum=["평지", "완만", "급경사", "정보없음"],
+    ),
+    Field(
+        "senior_friendly", "boolean",
+        "급경사 등산·공사 폐쇄가 아니며 평탄/완만한 산책로·광장·쉼터·무장애 시설 등이 있어 고령자도 안전하게 산책·휴식할 수 있는지 여부",
+    ),
 ]
 
 DEFAULT_PARK_TEMPLATE = "공원명: {name}\n설명: {description}\n주요시설: {facilities}"

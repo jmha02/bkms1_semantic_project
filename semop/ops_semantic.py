@@ -281,7 +281,7 @@ class SemFilter(Operator):
 
     def _judge(self, row: dict, model: str) -> tuple[bool, float, bool]:
         r = self.client.chat(self._prompt(row), model, system=self.SYSTEM, schema=self.SCHEMA,
-                             logprobs=True, num_predict=16)
+                             logprobs=True, top_logprobs=10, num_predict=16)
         if not isinstance(r.data, dict) or "answer" not in r.data:
             return False, 0.0, False
         ans = bool(r.data["answer"])

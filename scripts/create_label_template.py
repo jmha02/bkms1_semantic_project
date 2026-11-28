@@ -46,7 +46,8 @@ def main():
     ap.add_argument("--n", type=int, default=150)
     ap.add_argument("--priority-district", default="관악구")
     ap.add_argument("--judge-model", default=None, help="Optional Ollama model to pre-fill draft labels")
-    ap.add_argument("--condition", default="수변 또는 산책로와 휴식공간이 있고 경사가 완만하여 고령자도 쾌적하게 산책하기 적합한 공원이다.")
+    ap.add_argument("--cache", default=None, help="Optional SQLite cache path for LLM judge calls")
+    ap.add_argument("--condition", default="산악·등산 위주의 급경사 공원이 아니며, 수변 환경이나 산책로·광장·휴식공간이 갖춰져 고령자도 무리 없이 일상적으로 산책하고 휴식하기 적합한 공원이다.")
     ap.add_argument("--workers", type=int, default=2)
     args = ap.parse_args()
 
@@ -54,7 +55,7 @@ def main():
     sample = sample_parks(parks, n=args.n, priority_district=args.priority_district)
 
     if args.judge_model:
-        client = LLMClient(use_cache=False)
+        client = LLMClient(cache_path=args.cache, use_cache=bool(args.cache))
         ext = SemParkFeatureExtract(client, model=args.judge_model, dedup=False, max_workers=args.workers)
         labeled = ext.run(sample)
         flt = SemSuitabilityFilter(
