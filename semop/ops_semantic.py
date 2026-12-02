@@ -260,7 +260,7 @@ class SemFilter(Operator):
     SCHEMA = {"type": "object", "properties": {"answer": {"type": "boolean"}}, "required": ["answer"]}
 
     def __init__(self, client: LLMClient, model: str, condition: str, template: str,
-                 cascade_model: str | None = None, lo: float = 0.2, hi: float = 0.8,
+                 cascade_model: str | None = None, lo: float = 0.2, hi: float = 0.9,
                  dedup: bool = True, max_workers: int = 4, keep_all: bool = False,
                  prefix: str = "sem_"):
         if not (0.0 <= lo <= hi <= 1.0):

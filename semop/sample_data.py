@@ -10,6 +10,12 @@ from typing import NamedTuple
 import pandas as pd
 
 
+SEOUL_DISTRICTS: tuple[str, ...] = (
+    "강남구", "강동구", "강북구", "강서구", "관악구", "광진구", "구로구", "금천구",
+    "노원구", "도봉구", "동대문구", "동작구", "마포구", "서대문구", "서초구", "성동구",
+    "성북구", "송파구", "양천구", "영등포구", "용산구", "은평구", "종로구", "중구", "중랑구",
+)
+
 class BenchmarkDataset(NamedTuple):
     apartments: pd.DataFrame
     parks: pd.DataFrame
@@ -26,6 +32,7 @@ def load_tables(data_dir: str) -> dict[str, pd.DataFrame]:
         if not os.path.exists(path):
             raise FileNotFoundError(f"Expected dataset file not found: {path}")
         tables[name] = pd.read_csv(path)
+    tables["apartments"].attrs["semop_data_dir"] = os.path.abspath(data_dir)
     return tables
 
 

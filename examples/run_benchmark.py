@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import os
 import tempfile
+from pathlib import Path
 
 import pandas as pd
 
@@ -112,7 +113,19 @@ def main():
     ap.add_argument("--batch-size", type=int, default=1)
     ap.add_argument("--workers", type=int, default=2)
     ap.add_argument("--mock", action="store_true", help="Run offline with mock LLM responses")
+    ap.add_argument("--skip-baseline2", action="store_true",
+                    help="Real-query use: skip the slow Baseline2 (LLM on every park) comparison run "
+                         "and print the recommended apartments")
     args = ap.parse_args()
+
+    pq = QueryParser().parse_rule(args.query)
+    default_real = Path(__file__).resolve().parents[1] / "data" / "seoul"
+    if pq.park_max_walk_m is not None and not args.data_dir:
+        # Walking-network constraints need the real Seoul data (sample data has no walking/ folder).
+        if not (default_real / "walking").is_dir():
+            ap.error("보행망 조건이 있는 질의는 --data-dir(walking/ 폴더 포함)가 필요합니다.")
+        args.data_dir = str(default_real)
+        print(f"[info] 보행망 질의이므로 실데이터를 사용합니다: --data-dir {args.data_dir}")
 
     if args.data_dir:
         tables = load_tables(args.data_dir)
@@ -122,7 +135,6 @@ def main():
         tables = {"apartments": ds.apartments, "parks": ds.parks, "hospitals": ds.hospitals}
         relevant_ids = ds.relevant_apt_ids
 
-    pq = QueryParser().parse_rule(args.query)
     print(f"Parsed query: {pq}\n")
 
     rows = []
@@ -133,12 +145,15 @@ def main():
     rows.append(summarize_run("Baseline1_Keyword", r1, relevant_ids))
 
     # 2) Baseline 2: Unoptimized (SemOp first, no pushdown, no cache)
-    t2 = CostTracker()
-    c2 = _MockClient(t2) if args.mock else LLMClient(tracker=t2, use_cache=False)
-    r2 = build_baseline2_unoptimized(
-        pq, c2, model=args.model, max_workers=args.workers, tracker=t2
-    ).run(tables, verbose=True)
-    rows.append(summarize_run("Baseline2_Unoptimized", r2, relevant_ids))
+    if args.skip_baseline2:
+        print("[info] --skip-baseline2: Baseline2_Unoptimized 비교 실행을 건너뜁니다.\n")
+    else:
+        t2 = CostTracker()
+        c2 = _MockClient(t2) if args.mock else LLMClient(tracker=t2, use_cache=False)
+        r2 = build_baseline2_unoptimized(
+            pq, c2, model=args.model, max_workers=args.workers, tracker=t2
+        ).run(tables, verbose=True)
+        rows.append(summarize_run("Baseline2_Unoptimized", r2, relevant_ids))
 
     # 3) Optimized (Pushdown + Dedup + optional Batch/Cascade + Cache cold & warm)
     with tempfile.TemporaryDirectory() as tmp:
@@ -163,6 +178,22 @@ def main():
 
     print("\n=== Benchmark Summary ===")
     print(pd.DataFrame(rows).to_string(index=False))
+
+    if "walk_filter_parks" in r3_cold:
+        stats = r3_cold["walk_filter_parks"].attrs.get("walk_stats", {})
+        cross = ", 횡단보도 제외" if pq.avoid_crossings else ""
+        print(f"\n=== Walking-network check (도보 <= {pq.park_max_walk_m:g}m{cross}) ===")
+        print(", ".join(f"{k}={v}" for k, v in sorted(stats.items())) or "후보 쌍 없음")
+
+    if args.skip_baseline2:
+        rank = r3_cold.get("score_rank")
+        print("\n=== Recommended Apartments (Optimized) ===")
+        if rank is None or rank.empty:
+            print("조건을 만족하는 아파트가 없습니다.")
+        else:
+            cols = [c for c in ["apt_id", "apt_name", "district", "price_manwon", "suitable_parks",
+                                "water_parks", "min_park_dist_m", "min_hosp_dist_m", "score"] if c in rank.columns]
+            print(rank[cols].reset_index(drop=True).to_string())
 
     if r3_cold.output is not None and "answer" in r3_cold.output.columns:
         print("\n=== Final Recommendation Summary (SemAgg) ===")

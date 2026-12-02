@@ -17,13 +17,10 @@ from .llm import TRACKER, CostTracker, LLMClient
 from .ops_relational import GroupAgg, KeywordExtract, KeywordFilter, ScoreRank, SpatialJoin, SQLFilter
 from .ops_semantic import Field, RAGFilter, SemAgg, SemExtract, SemFilter
 from .pipeline import Pipeline
+from .sample_data import SEOUL_DISTRICTS
+from .walking_filter import WalkingParkFilter
+from .walking_query import looks_like_walking_query, wants_no_crossings
 
-
-SEOUL_DISTRICTS: tuple[str, ...] = (
-    "강남구", "강동구", "강북구", "강서구", "관악구", "광진구", "구로구", "금천구",
-    "노원구", "도봉구", "동대문구", "동작구", "마포구", "서대문구", "서초구", "성동구",
-    "성북구", "송파구", "양천구", "영등포구", "용산구", "은평구", "종로구", "중구", "중랑구",
-)
 _SEOUL_GU_RE = re.compile(
     "(?:" + "|".join(sorted(SEOUL_DISTRICTS, key=len, reverse=True)) + ")"
 )
@@ -41,6 +38,22 @@ class ParsedQuery:
     require_large_hospital: bool = True
     semantic_condition: str = "수변 또는 산책로와 휴식공간이 있고 경사가 완만하여 고령자도 쾌적하게 산책하기 적합한 공원이다."
     raw_query: str = ""
+    # Pedestrian-network constraints (set when the query mentions 도보/걸어서/횡단보도/보행망 ...).
+    # When `park_max_walk_m` is set, park pairs are re-checked on the Seoul walking network.
+    park_max_walk_m: float | None = None
+    avoid_crossings: bool = False
+
+
+DEFAULT_PARK_MAX_WALK_M = 1000.0   # used when a walking query gives no distance for the park
+
+_DIST = r"(?P<v>\d+(?:\.\d+)?)\s*(?P<u>km|m)"
+_WALK_WORD = r"(?:(?:도보|걸어서|직선(?:거리)?)\s*(?:로\s*)?)?"
+# "10km 이내에 대형병원" / "도보 500m 이내 병원"
+_HOSP_BEFORE_RE = re.compile(_WALK_WORD + _DIST + r"\s*이내(?:(?!공원)[^.,\d])*?병원", re.I)
+# "병원까지 (도보로) 500m", "대형병원은 1km 이내"
+_HOSP_AFTER_RE = re.compile(r"병원(?:까지|은|는|이|가|과|와|에서)?\s*(?:의\s*)?(?:거리(?:는|가)?\s*)?" + _WALK_WORD + _DIST, re.I)
+_PARK_BEFORE_RE = re.compile(_DIST + r"\s*이내(?:(?!병원)[^.,\d])*?공원", re.I)
+_PARK_AFTER_RE = re.compile(r"공원(?:까지|은|는|이|가|과|와)?\s*(?:의\s*)?(?:거리(?:는|가)?\s*)?" + _WALK_WORD + _DIST, re.I)
 
 
 class QueryParser:
@@ -76,30 +89,62 @@ class QueryParser:
     def parse_rule(query: str) -> ParsedQuery:
         pq = ParsedQuery(raw_query=query)
 
-        m_gu = _SEOUL_GU_RE.search(query) or re.search(r"(?:^|[\s시])([가-힣]{1,4}구)(?=[\s에서의를,]|$)", query)
+        m_gu = _SEOUL_GU_RE.search(query)
         if m_gu:
-            pq.district = m_gu.group(1) if m_gu.lastindex else m_gu.group(0)
+            pq.district = m_gu.group(0)
 
         m_price = re.search(r"(\d+(?:\.\d+)?)\s*억", query)
         if m_price:
             pq.max_price_manwon = int(round(float(m_price.group(1)) * 10_000))
 
-        # Match distance before "공원" or "이내에 공원"
-        m_park = re.search(r"(\d+(?:\.\d+)?)\s*(km|m)\s*이내[^.,]*?공원", query, re.IGNORECASE)
-        if m_park:
-            val, unit = float(m_park.group(1)), m_park.group(2).lower()
-            pq.park_max_dist_m = val * 1000.0 if unit == "km" else val
+        def _meters(m):
+            val, unit = float(m.group("v")), m.group("u").lower()
+            return val * 1000.0 if unit == "km" else val
 
-        m_hosp = re.search(r"(\d+(?:\.\d+)?)\s*(km|m)\s*이내[^.,]*?병원", query, re.IGNORECASE)
+        def _mask(text, span):
+            a, b = span
+            return text[:a] + " " * (b - a) + text[b:]
+
+        # Distances: "공원은 1km" (number after the noun) is bound first, then the hospital
+        # ("병원까지 (도보) 500m" / "10km 이내에 대형병원", always straight-line), then
+        # "800m 이내에 공원". Matched spans are masked so one number is never used twice,
+        # and a walking phrase about the hospital is not applied to the park.
+        m_park_after = _PARK_AFTER_RE.search(query)
+        masked = _mask(query, m_park_after.span()) if m_park_after else query
+        m_hosp = _HOSP_AFTER_RE.search(masked) or _HOSP_BEFORE_RE.search(masked)
+        park_text = query
         if m_hosp:
-            val, unit = float(m_hosp.group(1)), m_hosp.group(2).lower()
-            pq.hospital_max_dist_m = val * 1000.0 if unit == "km" else val
+            pq.hospital_max_dist_m = _meters(m_hosp)
+            masked = _mask(masked, m_hosp.span())
+            park_text = _mask(query, m_hosp.span())
+        m_park = m_park_after or _PARK_BEFORE_RE.search(masked)
+        if m_park:
+            pq.park_max_dist_m = _meters(m_park)
 
         pq.require_large_hospital = any(k in query for k in ("대형병원", "종합병원", "대학병원"))
+        if "병원" not in query:
+            # No hospital condition in the query -> no hospital join at all.
+            pq.hospital_max_dist_m = None
+            pq.require_large_hospital = False
+
+        if "공원" in park_text and looks_like_walking_query(park_text):
+            # "공원까지 도보 700m", "도보 700m 이내 공원" -> walking limit; none given -> default.
+            m_walk = (re.search(r"공원[^.,]*?(?:도보|걸어서)\s*(?:로\s*)?(\d+(?:\.\d+)?)\s*(km|m)", park_text, re.I)
+                      or re.search(r"(?:도보|걸어서)\s*(?:로\s*)?(\d+(?:\.\d+)?)\s*(km|m)[^.,]*?공원", park_text, re.I))
+            if m_walk:
+                val, unit = float(m_walk.group(1)), m_walk.group(2).lower()
+                pq.park_max_walk_m = val * 1000.0 if unit == "km" else val
+            elif m_park:
+                pq.park_max_walk_m = pq.park_max_dist_m
+            else:
+                pq.park_max_walk_m = DEFAULT_PARK_MAX_WALK_M
+            # Walking distance >= straight-line distance, so the straight-line join is a safe pre-filter.
+            pq.park_max_dist_m = pq.park_max_walk_m
+            pq.avoid_crossings = wants_no_crossings(park_text)
 
         qual_clues = []
         if "수변" in query:
-            qual_clues.append("수변 산책이 가능하고")
+            qual_clues.append("하천·호수·연못 등 실제 물가를 따라 수변 산책이 가능하고(분수·바닥분수·약수터만 있는 곳은 해당 없음)")
         if "보행환경" in query or "상권" in query:
             qual_clues.append("보행환경과 생활 편의성이 좋으며")
         if "고령" in query or "노인" in query:
@@ -111,7 +156,7 @@ class QueryParser:
     def parse(self, query: str, client: LLMClient | None = None,
               model: str | None = None) -> ParsedQuery:
         fallback = self.parse_rule(query)
-        if client is None or not model:
+        if client is None or not model or looks_like_walking_query(query):
             return fallback
         try:
             r = client.chat(
@@ -144,7 +189,9 @@ class QueryParser:
 # Domain Semantic Operators (Proposal Section 3.2)
 # ---------------------------------------------------------------------------
 PARK_FIELDS: list[Field] = [
-    Field("has_water", "boolean", "하천, 한강, 연못, 호수, 분수, 계곡, 수변 산책로 등 물/수변 요소가 있는지 여부"),
+    Field("has_water", "boolean",
+          "하천, 한강, 호수, 연못, 저수지, 실개천, 계곡, 수변 산책로 등 실제 물가(수변 공간)가 있는지 여부. "
+          "분수, 바닥분수, 약수터, 물놀이장, 인공 수경시설만 있으면 false"),
     Field("has_walking_trail", "boolean", "산책로, 보행로, 둘레길, 데크길, 순환로, 숲길 등 걷기 좋은 길이 있는지 여부 (폐쇄/공사중이면 false)"),
     Field("has_rest_area", "boolean", "벤치, 정자, 쉼터, 광장, 잔디마당, 휴게/편의시설 등 휴식 공간이 있는지 여부"),
     Field(
@@ -192,7 +239,7 @@ class SemSuitabilityFilter(SemFilter):
 
     def __init__(self, client: LLMClient, model: str, condition: str,
                  template: str = DEFAULT_SUITABILITY_TEMPLATE,
-                 cascade_model: str | None = None, lo: float = 0.2, hi: float = 0.8,
+                 cascade_model: str | None = None, lo: float = 0.2, hi: float = 0.9,
                  dedup: bool = True, max_workers: int = 4, keep_all: bool = False,
                  prefix: str = "sem_"):
         super().__init__(
@@ -213,6 +260,25 @@ class SemSuitabilityFilter(SemFilter):
 # ---------------------------------------------------------------------------
 # Proposal Comparison Pipelines (Section 4.1)
 # ---------------------------------------------------------------------------
+def _add_park_join(p: Pipeline, pq: ParsedQuery, apt_step: str, parks_step: str,
+                   walking_data_dir=None) -> str:
+    """Straight-line SpatialJoin, plus a walking-network re-check for walking queries."""
+    p.add(
+        "join_parks",
+        lambda ctx: SpatialJoin(pq.park_max_dist_m, right_prefix="park_").run(ctx[apt_step], ctx[parks_step]),
+        inputs=[apt_step, parks_step],
+    )
+    if pq.park_max_walk_m is None:
+        return "join_parks"
+
+    def _walk(ctx):
+        data_dir = walking_data_dir or ctx["apartments"].attrs.get("semop_data_dir")
+        return WalkingParkFilter(data_dir, pq.park_max_walk_m, pq.avoid_crossings).run(ctx["join_parks"])
+
+    p.add("walk_filter_parks", _walk, inputs=["join_parks"])
+    return "walk_filter_parks"
+
+
 def _apt_where_clause(pq: ParsedQuery) -> str:
     clauses = []
     if pq.district:
@@ -291,18 +357,13 @@ def _add_final_rank_steps(p: Pipeline, park_join_step: str, top_k: int = 10) -> 
 
 
 def build_baseline1_keyword(pq: ParsedQuery, top_k: int = 10,
-                            tracker: CostTracker = TRACKER) -> Pipeline:
+                            tracker: CostTracker = TRACKER, walking_data_dir=None) -> Pipeline:
     """Baseline 1: SQL + SpatialJoin + deterministic keyword extraction & filter (0 LLM calls)."""
     p = Pipeline("Baseline1_Keyword", tracker=tracker)
     p.add("sql_apartments", lambda ctx: SQLFilter(_apt_where_clause(pq)).run(ctx["apartments"]),
           inputs="apartments")
     apt_ready = _add_hospital_steps(p, pq, "sql_apartments")
-
-    p.add(
-        "join_parks",
-        lambda ctx: SpatialJoin(pq.park_max_dist_m, right_prefix="park_").run(ctx[apt_ready], ctx["parks"]),
-        inputs=[apt_ready, "parks"],
-    )
+    joined = _add_park_join(p, pq, apt_ready, "parks", walking_data_dir)
     p.add(
         "kw_extract",
         lambda ctx: KeywordExtract(
@@ -320,8 +381,8 @@ def build_baseline1_keyword(pq: ParsedQuery, top_k: int = 10,
                     ("완만", ["완만", "무장애"]),
                 ])
             },
-        ).run(ctx["join_parks"]),
-        inputs="join_parks",
+        ).run(ctx[joined]),
+        inputs=joined,
     )
     p.add(
         "kw_filter",
@@ -338,7 +399,7 @@ def build_baseline1_keyword(pq: ParsedQuery, top_k: int = 10,
 
 def build_baseline2_unoptimized(pq: ParsedQuery, client: LLMClient, model: str,
                                 top_k: int = 10, max_workers: int = 4,
-                                tracker: CostTracker = TRACKER) -> Pipeline:
+                                tracker: CostTracker = TRACKER, walking_data_dir=None) -> Pipeline:
     """
     Baseline 2 (Unoptimized): runs SemParkFeatureExtract and SemSuitabilityFilter
     across ALL parks BEFORE SQL/Spatial filter pushdown (dedup=False, batch_size=1, no cascade).
@@ -364,22 +425,16 @@ def build_baseline2_unoptimized(pq: ParsedQuery, client: LLMClient, model: str,
     p.add("sql_apartments", lambda ctx: SQLFilter(_apt_where_clause(pq)).run(ctx["apartments"]),
           inputs="apartments")
     apt_ready = _add_hospital_steps(p, pq, "sql_apartments")
-    p.add(
-        "join_parks",
-        lambda ctx: SpatialJoin(pq.park_max_dist_m, right_prefix="park_").run(
-            ctx[apt_ready], ctx["sem_filter_all_parks"]
-        ),
-        inputs=[apt_ready, "sem_filter_all_parks"],
-    )
-    _add_final_rank_steps(p, "join_parks", top_k=top_k)
+    joined = _add_park_join(p, pq, apt_ready, "sem_filter_all_parks", walking_data_dir)
+    _add_final_rank_steps(p, joined, top_k=top_k)
     return p
 
 
 def build_optimized(pq: ParsedQuery, client: LLMClient, model: str,
-                    cascade_model: str | None = None, lo: float = 0.2, hi: float = 0.8,
+                    cascade_model: str | None = None, lo: float = 0.2, hi: float = 0.9,
                     batch_size: int = 1, max_workers: int = 4, top_k: int = 10,
                     with_summary: bool = False, summary_model: str | None = None,
-                    tracker: CostTracker = TRACKER) -> Pipeline:
+                    tracker: CostTracker = TRACKER, walking_data_dir=None) -> Pipeline:
     """
     Optimized pipeline (Proposal 4.1 + Assignment R4):
       1) SQLFilter + SpatialJoin pushdown BEFORE any LLM call
@@ -391,11 +446,7 @@ def build_optimized(pq: ParsedQuery, client: LLMClient, model: str,
     p.add("sql_apartments", lambda ctx: SQLFilter(_apt_where_clause(pq)).run(ctx["apartments"]),
           inputs="apartments")
     apt_ready = _add_hospital_steps(p, pq, "sql_apartments")
-    p.add(
-        "join_parks",
-        lambda ctx: SpatialJoin(pq.park_max_dist_m, right_prefix="park_").run(ctx[apt_ready], ctx["parks"]),
-        inputs=[apt_ready, "parks"],
-    )
+    joined = _add_park_join(p, pq, apt_ready, "parks", walking_data_dir)
 
     park_template = "공원명: {park_name}\n설명: {park_description}\n주요시설: {park_facilities}"
     park_fields_prefixed = [
@@ -412,9 +463,9 @@ def build_optimized(pq: ParsedQuery, client: LLMClient, model: str,
         lambda ctx: SemParkFeatureExtract(
             client, model=model, template=park_template, fields=park_fields_prefixed,
             dedup=True, batch_size=batch_size, max_workers=max_workers,
-        ).run(ctx["join_parks"]),
+        ).run(ctx[joined]),
         semantic=True,
-        inputs="join_parks",
+        inputs=joined,
     )
     p.add(
         "sem_filter_matched_parks",
@@ -434,7 +485,10 @@ def build_optimized(pq: ParsedQuery, client: LLMClient, model: str,
             rank_df = ctx["score_rank"].copy()
             if "price_manwon" in rank_df.columns:
                 rank_df["price_eok"] = (rank_df["price_manwon"] / 10_000.0).round(2)
-            hosp_part = ", 최근접대형병원={min_hosp_dist_m}m" if "min_hosp_dist_m" in rank_df.columns else ""
+            has_hosp = "min_hosp_dist_m" in rank_df.columns
+            hosp_label = "최근접대형병원" if pq.require_large_hospital else "최근접병원"
+            hosp_part = f", {hosp_label}={{min_hosp_dist_m}}m" if has_hosp else ""
+            access = "공원/병원 접근성" if has_hosp else "공원 접근성(병원은 언급하지 말 것)"
             tpl = (
                 "아파트={apt_name} ({district}), 가격={price_eok}억원, "
                 "적합공원={suitable_parks}개 (수변={water_parks}, 고령자친화={senior_parks}), "
@@ -443,7 +497,7 @@ def build_optimized(pq: ParsedQuery, client: LLMClient, model: str,
             return SemAgg(
                 client,
                 model=summary_model or cascade_model or model,
-                instruction="추천된 상위 아파트들의 가격(억원), 공원/병원 접근성, 수변·고령자 친화 공원 특징을 비교해 3문장 이내로 추천 요약을 작성하라.",
+                instruction=f"추천된 상위 아파트들의 가격(억원), {access}, 수변·고령자 친화 공원 특징을 비교해 3문장 이내로 추천 요약을 작성하라.",
                 template=tpl,
             ).run(rank_df)
 
