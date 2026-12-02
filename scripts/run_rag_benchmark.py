@@ -287,7 +287,7 @@ def main():
     args = ap.parse_args()
 
     os.makedirs(args.out_dir, exist_ok=True)
-    tables = load_tables(args.data_dir)
+    tables = load_tables(args.data_dir, dedupe_parks=False)
     gt = pd.read_csv(args.ground_truth)
 
     print(f"=== 1) Running Leak-Free Exp2 + RAG Sweep on {len(gt)} GT parks ===", flush=True)

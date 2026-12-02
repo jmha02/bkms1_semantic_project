@@ -568,7 +568,7 @@ def main():
     batch_sizes = [int(x.strip()) for x in args.batch_sizes.split(",") if x.strip()]
 
     if args.data_dir:
-        tables = load_tables(args.data_dir)
+        tables = load_tables(args.data_dir, dedupe_parks=False)
         gt_path = args.ground_truth or os.path.join(args.data_dir, "park_ground_truth.csv")
         gt = pd.read_csv(gt_path) if os.path.exists(gt_path) else None
         relevant_ids = _compute_relevant_apts(tables, gt, args.query) if gt is not None else None

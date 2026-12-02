@@ -67,6 +67,18 @@ python examples/run_benchmark.py --data-dir data/seoul \
 - 보행 질의에서 `--data-dir`을 생략하면 `data/seoul`을 자동으로 사용합니다(샘플 데이터에는 보행망이 없습니다).
 - `run_benchmark.py --skip-baseline2`: 공원 전체에 LLM을 호출하는 느린 Baseline2 비교를 건너뛰고 Optimized 추천 표를 함께 출력합니다.
 
+### 공원 중복 제거
+
+`parks.csv`는 서울 주요공원(숫자 id), 추가 주요공원(`MP…`), 전국도시공원 표준데이터(`NP…`)를 합친 것이라 같은 공원이 두 번 들어간 경우가 있습니다(예: `천호근린공원`(18)과 `천호공원`(MP0001)). `load_tables`는 기본으로 `semop/park_dedup.py`의 규칙으로 중복을 제거합니다(현재 1093곳 → 1051곳, 42곳 제거). 원본 CSV는 바꾸지 않습니다.
+
+- 같은 구 안에서만 비교합니다.
+- `name`: 출처가 다르고 핵심 이름(`근린공원`·`공원` 등 접미사와 비 NP 이름의 괄호 제거)이 같으며 350m 이내.
+- `same_point`: 출처가 다르고 좌표가 5m 이내(이름이 달라도 같은 공원, 예: 자매근린공원 = 앙카라근린공원).
+- `np_twin`: NP끼리 이름과 설명이 완전히 같고 350m 이내.
+- 남기는 쪽: 정답 라벨이 있는 id > 숫자 id > MP > NP.
+- 중복 목록 확인: `python -m semop.park_dedup data/seoul [--out dup.csv]`
+- `run_experiments.py`, `run_rag_benchmark.py`는 라벨된 공원을 모두 평가하도록 `load_tables(..., dedupe_parks=False)`로 중복 제거를 끕니다.
+
 ### 알려진 한계
 
 - **횡단보도 회피는 근사입니다.** 대표 좌표와 보행 링크를 잇는 최대 150m 직선 연결은 검증되지 않아 도로를 가로지를 수 있습니다. 반대로 좌표에서 가장 가까운 링크가 횡단보도이면 그 아파트–공원 쌍은 제외됩니다.
@@ -132,6 +144,7 @@ python scripts/run_rag_benchmark.py \
 - `semop/ops_relational.py`: `SQLFilter`, `SpatialJoin`, `GroupAgg`, `ScoreRank`, `KeywordExtract`, `KeywordFilter`
 - `semop/domain.py`: `QueryParser`, `SemParkFeatureExtract`, `SemSuitabilityFilter`, `build_baseline1_keyword`, `build_baseline2_unoptimized`, `build_baseline_rag`, `build_optimized`
 - `semop/sample_data.py`: `load_tables`, `make_sample_dataset`
+- `semop/park_dedup.py`: 여러 출처를 합친 공원 데이터의 중복 제거
 - `semop/walking_query.py`, `semop/walking_routes.py`, `semop/walking_filter.py`: 보행 질의 감지, 서울시 보행 링크 최단경로(`WalkingRouter`), 파이프라인용 `WalkingParkFilter`
 - `semop/pipeline.py`: `Pipeline`, `PipelineResult`, `StepResult`
 - `semop/eval.py`: `precision_recall_f1`, `field_accuracy`, `precision_at_k`, `recall_at_k`, `ranking_metrics`

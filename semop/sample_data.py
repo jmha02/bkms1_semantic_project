@@ -24,14 +24,29 @@ class BenchmarkDataset(NamedTuple):
     relevant_apt_ids: set[str]
 
 
-def load_tables(data_dir: str) -> dict[str, pd.DataFrame]:
-    """Load `apartments.csv`, `parks.csv`, `hospitals.csv` from `data_dir`."""
+def load_tables(data_dir: str, dedupe_parks: bool = True) -> dict[str, pd.DataFrame]:
+    """Load `apartments.csv`, `parks.csv`, `hospitals.csv` from `data_dir`.
+
+    With `dedupe_parks` (default) duplicate parks from the merged park sources are
+    dropped (see `semop.park_dedup`); the dropped rows (as dicts) are in
+    `tables["parks"].attrs["park_dedup_report"]`. Park-level evaluation against
+    `park_ground_truth.csv` should pass `dedupe_parks=False` to keep every labelled id.
+    """
     tables = {}
     for name in ("apartments", "parks", "hospitals"):
         path = os.path.join(data_dir, f"{name}.csv")
         if not os.path.exists(path):
             raise FileNotFoundError(f"Expected dataset file not found: {path}")
-        tables[name] = pd.read_csv(path)
+        tables[name] = pd.read_csv(path, dtype={"park_id": str} if name == "parks" else None)
+    if dedupe_parks:
+        from .park_dedup import dedupe_parks as _dedupe
+
+        gt_path = os.path.join(data_dir, "park_ground_truth.csv")
+        labelled = (pd.read_csv(gt_path, dtype={"park_id": str})["park_id"]
+                    if os.path.exists(gt_path) else None)
+        parks, report = _dedupe(tables["parks"], labelled_ids=labelled)
+        parks.attrs["park_dedup_report"] = report.to_dict("records")
+        tables["parks"] = parks
     tables["apartments"].attrs["semop_data_dir"] = os.path.abspath(data_dir)
     return tables
 
