@@ -1,5 +1,4 @@
-# Project data & outputs
-data/
+# Project outputs (data/ is tracked)
 results/
 logs/
 
@@ -13,6 +12,7 @@ dist/
 
 # Local LLM caches, logs, secrets & OS files
 *.sqlite
+!data/**/*.sqlite
 *.db
 *.log
 .env
