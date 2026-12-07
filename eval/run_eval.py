@@ -1,0 +1,223 @@
+"""
+Run pipeline configurations over the evaluation queries and record per-query results.
+
+For every (config, query) one JSON line is appended to <out-dir>/<config>.jsonl with:
+  - parser slots vs gold slots (QueryParser accuracy)
+  - predicted vs gold apartment set (end-to-end accuracy), top-k list
+  - park-level confusion counts on the gold candidate parks (semantic filter accuracy)
+  - cost: LLM calls, prompt/output tokens, cache hits, failures, wall time, calls per model
+
+Runs are resumable: queries already in the jsonl file are skipped, so the cost recorded
+is always the first (cold) run. Delete the file to re-run a config.
+
+Usage:
+    python eval/run_eval.py --configs keyword,optimized_cascade --split test
+    python eval/run_eval.py --configs unoptimized,rag_global --sample 40      # expensive configs on a subset
+    python eval/run_eval.py --configs all --mock --limit 10                   # offline smoke test
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import time
+import traceback
+from pathlib import Path
+
+import pandas as pd
+
+from common import DEFAULT_DATA_DIR, EVAL_DIR, ROOT, load_eval_tables, read_jsonl
+from semop import (CostTracker, LLMClient, ParsedQuery, QueryParser, build_baseline1_keyword,
+                   build_baseline2_unoptimized, build_baseline_rag, build_optimized)
+
+DEFAULT_CONDITION = ParsedQuery().semantic_condition
+CONFIGS = ["keyword", "rag_global", "rag_pushdown", "unoptimized",
+           "optimized_small", "optimized_large", "optimized_cascade", "optimized_cascade_cached"]
+
+
+def build(cfg: str, pq: ParsedQuery, client, a, tracker: CostTracker, data_dir: str):
+    common = dict(top_k=a.top_k, tracker=tracker)
+    if cfg == "keyword":
+        return build_baseline1_keyword(pq, walking_data_dir=data_dir, **common)
+    if cfg in ("rag_global", "rag_pushdown"):
+        return build_baseline_rag(pq, client, model=a.small_model, embed_model=a.embed_model,
+                                  top_k_retrieve=a.rag_k, pushdown=cfg == "rag_pushdown", **common)
+    if cfg == "unoptimized":
+        return build_baseline2_unoptimized(pq, client, model=a.small_model, max_workers=a.workers,
+                                           walking_data_dir=data_dir, **common)
+    model = a.large_model if cfg == "optimized_large" else a.small_model
+    cascade = a.large_model if cfg.startswith("optimized_cascade") else None
+    return build_optimized(pq, client, model=model, cascade_model=cascade, max_workers=a.workers,
+                           walking_data_dir=data_dir, **common)
+
+
+def parsed_slots(pq: ParsedQuery) -> dict:
+    cond = pq.semantic_condition
+    tags = [] if cond == DEFAULT_CONDITION else \
+        [t for t, k in (("water", "수변"), ("walkenv", "보행환경"), ("senior", "고령자")) if k in cond]
+    walk = pq.park_max_walk_m is not None
+    return {
+        "district": pq.district, "max_price_manwon": pq.max_price_manwon,
+        # The service always applies a park condition, so "no park" is never parsed.
+        "park": {"mode": "walk" if walk else "straight",
+                 "dist_m": float(pq.park_max_walk_m if walk else pq.park_max_dist_m),
+                 "avoid_crossings": bool(pq.avoid_crossings)},
+        "tags": sorted(tags),
+        "hospital": None if pq.hospital_max_dist_m is None else
+        {"dist_m": float(pq.hospital_max_dist_m), "large": bool(pq.require_large_hospital)},
+    }
+
+
+def slot_match(pred: dict, gold: dict) -> dict:
+    g = {**gold, "tags": sorted(gold["tags"])}
+    return {k: pred[k] == g[k] for k in ("district", "max_price_manwon", "park", "tags", "hospital")}
+
+
+def set_prf(pred: set, gold: set) -> dict:
+    if not pred and not gold:
+        return {"precision": 1.0, "recall": 1.0, "f1": 1.0}
+    tp = len(pred & gold)
+    p = tp / len(pred) if pred else 0.0
+    r = tp / len(gold) if gold else 0.0
+    return {"precision": p, "recall": r, "f1": 2 * p * r / (p + r) if p + r else 0.0}
+
+
+def survivors(res) -> set:
+    """Park ids in the table fed into `agg_apartments` = parks the pipeline accepted."""
+    names = [s.step for s in res.steps]
+    if "agg_apartments" not in names:
+        return set()
+    df = res.steps[names.index("agg_apartments") - 1].output
+    return set(df["park_park_id"].astype(str)) if "park_park_id" in df.columns else set()
+
+
+def run_one(cfg, q, gold, tables, client, a) -> dict:
+    tracker = CostTracker()
+    client.tracker = tracker
+    gold_slots = json.loads(q["slots"])
+    pq = QueryParser.parse_rule(q["query"]) if a.parser == "rule" else \
+        QueryParser().parse(q["query"], client=client, model=a.small_model)
+    pslots = parsed_slots(pq)
+    sm = slot_match(pslots, gold_slots)
+    rec = {"config": cfg, "qid": q["qid"], "group": q["group"], "form": q["form"],
+           "category": q["category"], "split": q["split"], "parsed_slots": pslots,
+           "slot_match": sm, "parse_ok": all(sm.values()) if gold_slots["park"] else
+           all(v for k, v in sm.items() if k != "park")}
+
+    t0 = time.perf_counter()
+    try:
+        res = build(cfg, pq, client, a, tracker, a.data_dir).run(tables, verbose=False)
+        err = None
+    except Exception as e:  # keep going; the failure itself is a result
+        res, err = None, f"{type(e).__name__}: {e}"
+        traceback.print_exc()
+    rec["wall_s"] = round(time.perf_counter() - t0, 2)
+    rec["error"] = err
+
+    gold_apts = set(gold["gold_apts"])
+    if res is not None and "agg_apartments" in res:
+        pred_apts = set(res["agg_apartments"]["apt_id"].astype(str))
+        ranked = res["score_rank"]["apt_id"].astype(str).tolist() if "score_rank" in res else []
+    else:
+        pred_apts, ranked = set(), []
+    rec.update({"pred_apts": sorted(pred_apts), "ranked": ranked, "n_gold": len(gold_apts),
+                "n_pred": len(pred_apts), "exact_match": pred_apts == gold_apts,
+                **set_prf(pred_apts, gold_apts)})
+    for k in (1, 3, 5):
+        top = ranked[:k]
+        rec[f"P@{k}"] = (sum(x in gold_apts for x in top) / len(top)) if top else float(not gold_apts)
+
+    # Park-level confusion on gold candidate parks (meaningful when the parse is correct).
+    acc = survivors(res) if res is not None else set()
+    cand, pos = set(gold["candidate_parks"]), set(gold["positive_parks"])
+    rec.update({"park_tp": len(cand & pos & acc), "park_fp": len((cand - pos) & acc),
+                "park_fn": len((cand & pos) - acc), "park_tn": len(cand - pos - acc)})
+
+    tot = tracker.summary()[0] if tracker.records else {}
+    rec.update({"llm_calls": tot.get("llm_calls", 0), "cache_hits": tot.get("cache_hits", 0),
+                "failures": tot.get("failures", 0), "prompt_tokens": tot.get("prompt_tokens", 0),
+                "output_tokens": tot.get("output_tokens", 0), "total_tokens": tot.get("total_tokens", 0),
+                "llm_time_s": tot.get("llm_time_s", 0.0),
+                "calls_by_model": {r["model"]: r["llm_calls"] for r in tracker.summary(by="model")}})
+    return rec
+
+
+def select_queries(qs: pd.DataFrame, a) -> pd.DataFrame:
+    if a.split != "all":
+        qs = qs[qs["split"] == a.split]
+    if a.categories:
+        qs = qs[qs["category"].isin(a.categories.split(","))]
+    if a.sample:
+        # Stratified by category, whole paraphrase groups kept together.
+        groups = qs.drop_duplicates("group")
+        per = max(1, round(a.sample / groups["category"].nunique() / 2))
+        keep = groups.groupby("category", group_keys=False).apply(
+            lambda g: g.sample(min(len(g), per), random_state=0))["group"]
+        qs = qs[qs["group"].isin(set(keep))]
+    if a.limit:
+        qs = qs.head(a.limit)
+    return qs
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--configs", default="keyword,optimized_cascade",
+                    help=f"comma list or 'all': {','.join(CONFIGS)}")
+    ap.add_argument("--data-dir", default=str(DEFAULT_DATA_DIR))
+    ap.add_argument("--queries", default=str(EVAL_DIR / "queries.csv"))
+    ap.add_argument("--gold", default=str(EVAL_DIR / "gold.jsonl"))
+    ap.add_argument("--scope", choices=["labeled", "all"], default="labeled",
+                    help="must match the scope build_gold.py was run with")
+    ap.add_argument("--split", choices=["dev", "test", "all"], default="test")
+    ap.add_argument("--categories", default=None)
+    ap.add_argument("--sample", type=int, default=None, help="stratified subset of ~N queries")
+    ap.add_argument("--limit", type=int, default=None)
+    ap.add_argument("--parser", choices=["rule", "llm"], default="rule")
+    ap.add_argument("--small-model", default="qwen3.5:2b")
+    ap.add_argument("--large-model", default="qwen3.5:9b")
+    ap.add_argument("--embed-model", default="bge-m3")
+    ap.add_argument("--rag-k", type=int, default=10)
+    ap.add_argument("--top-k", type=int, default=10)
+    ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--mock", action="store_true", help="offline deterministic mock LLM (smoke test)")
+    ap.add_argument("--out-dir", default=str(ROOT / "results" / "eval"))
+    a = ap.parse_args()
+
+    cfgs = CONFIGS if a.configs == "all" else a.configs.split(",")
+    unknown = set(cfgs) - set(CONFIGS)
+    if unknown:
+        ap.error(f"unknown configs: {sorted(unknown)}")
+    out_dir = Path(a.out_dir) / ("mock" if a.mock else "")
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    tables = load_eval_tables(a.data_dir, scope=a.scope)
+    gold = {g["qid"]: g for g in read_jsonl(a.gold)}
+    if next(iter(gold.values()))["scope"] != a.scope:
+        ap.error("gold.jsonl was built with a different --scope; re-run build_gold.py")
+    qs = select_queries(pd.read_csv(a.queries), a)
+    print(f"{len(qs)} queries x {len(cfgs)} configs -> {out_dir}")
+
+    for cfg in cfgs:
+        path = out_dir / f"{cfg}.jsonl"
+        done = {r["qid"] for r in read_jsonl(path)} if path.exists() else set()
+        if a.mock:
+            import sys
+            sys.path.insert(0, str(ROOT / "tests"))
+            from test_domain import DeterministicMockClient
+            client = DeterministicMockClient(CostTracker(), use_cache=cfg.endswith("_cached"))
+            a.embed_model = None   # RAGFilter falls back to TF-IDF retrieval
+        else:
+            cache = str(out_dir / f"cache_{cfg}.sqlite") if cfg.endswith("_cached") else None
+            client = LLMClient(cache_path=cache, use_cache=cache is not None)
+        todo = qs[~qs["qid"].isin(done)]
+        print(f"[{cfg}] {len(done)} done, {len(todo)} to run")
+        with open(path, "a", encoding="utf-8") as f:
+            for i, q in enumerate(todo.to_dict("records"), 1):
+                rec = run_one(cfg, q, gold[q["qid"]], tables, client, a)
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                f.flush()
+                print(f"  [{cfg}] {i}/{len(todo)} {q['qid']} f1={rec['f1']:.2f} "
+                      f"calls={rec['llm_calls']} wall={rec['wall_s']}s{' ERR' if rec['error'] else ''}")
+
+
+if __name__ == "__main__":
+    main()
