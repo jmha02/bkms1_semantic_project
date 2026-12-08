@@ -1,7 +1,7 @@
 """
 Aggregate eval/run_eval.py outputs into tables, confidence intervals and figures.
 
-Outputs (in --results-dir):
+Outputs (in --out-dir, default --results-dir):
   summary.md              all tables below, ready to paste into the slide deck
   table_overall.csv       per config: accuracy (95% bootstrap CI) + cost
   table_category.csv      per config x category: mean apartment F1
@@ -79,13 +79,15 @@ def md(df: pd.DataFrame, floatfmt: int = 3) -> str:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--results-dir", default=str(ROOT / "results" / "eval"))
+    ap.add_argument("--out-dir", default=None, help="where tables/figures go (default: --results-dir)")
     ap.add_argument("--ref", default="Optimized_Cascade", help="reference config for paired comparisons")
     ap.add_argument("--configs", default=None, help="comma list to restrict the comparison")
     ap.add_argument("--queries", default=str(EVAL_DIR / "queries.csv"))
     a = ap.parse_args()
-    out = Path(a.results_dir)
+    out = Path(a.out_dir or a.results_dir)
+    out.mkdir(parents=True, exist_ok=True)
 
-    files = sorted(glob.glob(str(out / "*.jsonl")))
+    files = sorted(glob.glob(str(Path(a.results_dir) / "*.jsonl")))
     if not files:
         raise SystemExit(f"no *.jsonl results in {out}")
     d = pd.concat([pd.read_json(f, lines=True, dtype={"qid": str}) for f in files], ignore_index=True)

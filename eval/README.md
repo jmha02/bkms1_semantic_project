@@ -80,9 +80,10 @@ python eval/run_eval.py --configs Optimized_Cascade_Wide,Optimized_Cascade_Wide_
 
 # 메인 표 (results/eval/)
 python eval/analyze_eval.py --configs Baseline1_Keyword,Baseline_RAG_Pushdown,Optimized_Pushdown,Optimized_Cascade
-# 부분집합 비교, cascade 비교: 비교할 jsonl을 링크해 둔 폴더를 따로 분석해요.
-python eval/analyze_eval.py --results-dir results/eval/subset
-python eval/analyze_eval.py --results-dir results/eval/cascade
+# 부분집합(22개) 비교
+python eval/analyze_eval.py --configs Baseline1_Keyword,Baseline_RAG_Global,Baseline_RAG_Pushdown,Baseline2_Unoptimized,Optimized_Pushdown,Optimized_Large,Optimized_Cascade --out-dir results/eval/subset
+# cascade 임계값·캐시 비교
+python eval/analyze_eval.py --configs Optimized_Pushdown,Optimized_Cascade,Optimized_Cascade_Wide,Optimized_Cascade_Wide_Cached --out-dir results/eval/cascade
 ```
 
 - 중간에 멈춰도 다시 실행하면 이어서 돌아가요. 이미 끝난 질의는 건너뛰어서 첫 실행(cold)의 비용이 보존됩니다.
@@ -98,4 +99,4 @@ python eval/analyze_eval.py --results-dir results/eval/cascade
 2. **양성 공원 수** (226개 중): 기본 조건 120, 수변 77, 보행환경 134, 고령 138이에요. 라벨 범위(`--scope labeled`) 밖의 공원은 평가에 포함되지 않아요.
 3. **RAG 베이스라인은 도보(보행망) 조건을 적용하지 않아요.** `build_baseline_rag`에 walking 처리가 없어요. C4에서 RAG가 지는 건 RAG 자체의 약점이 아니라 구현 범위 차이예요. RAG와 비교할 때는 C4를 빼고 보세요.
 4. **C5(정량 전용)는 서비스가 지원하지 않는 유형이에요.** 파서가 항상 기본 공원 조건을 붙이기 때문에 F1이 낮게 나오는 게 정상이에요. 라우팅 한계로 분석하면 됩니다.
-5. **이미 발견된 파서 버그:** "대형병원**까지는** 3km"처럼 '까지는'이 붙으면 병원 거리를 읽지 못하고 기본값 10km를 써요. 그래서 B 표현의 병원 슬롯 정확도가 50~64%로 떨어져요.
+5. **이미 발견된 파서 버그:** "대형병원**까지는** 3km"처럼 '까지는'이 붙으면 병원 거리를 읽지 못하고 기본값 10km를 써요. 그래서 B 표현의 병원 슬롯 정확도가 18~59%로 떨어져요(유형별).
