@@ -16,7 +16,7 @@ All config comparisons use only the queries every compared config has finished
 (the common set), so differences are paired and not caused by different subsets.
 
 Usage:
-    python eval/analyze_eval.py --results-dir results/eval --ref optimized_cascade
+    python eval/analyze_eval.py --results-dir results/eval --ref Optimized_Cascade
 """
 from __future__ import annotations
 
@@ -79,7 +79,7 @@ def md(df: pd.DataFrame, floatfmt: int = 3) -> str:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--results-dir", default=str(ROOT / "results" / "eval"))
-    ap.add_argument("--ref", default="optimized_cascade", help="reference config for paired comparisons")
+    ap.add_argument("--ref", default="Optimized_Cascade", help="reference config for paired comparisons")
     ap.add_argument("--configs", default=None, help="comma list to restrict the comparison")
     ap.add_argument("--queries", default=str(EVAL_DIR / "queries.csv"))
     a = ap.parse_args()
@@ -212,10 +212,10 @@ def _figures(overall: pd.DataFrame, dc: pd.DataFrame, cat: pd.DataFrame, ref: st
                          "xtick.color": INK2, "ytick.color": INK2, "axes.edgecolor": GRID})
 
     # Cost vs accuracy: one point per config, identity by direct label (no color legend).
-    from matplotlib.ticker import FuncFormatter
+    from matplotlib.ticker import FuncFormatter, NullFormatter
 
     fig, ax = plt.subplots(figsize=(7.5, 4.8))
-    labels: dict[tuple, list[str]] = {}
+    pts = []
     for c, r in overall.iterrows():
         f1 = dc.loc[dc["config"] == c, "f1"].to_numpy()
         lo, hi = boot_ci(f1)
@@ -223,13 +223,29 @@ def _figures(overall: pd.DataFrame, dc: pd.DataFrame, cat: pd.DataFrame, ref: st
         col = ACCENT if c == ref else MUTED
         ax.errorbar(x, r["F1"], yerr=[[r["F1"] - lo], [hi - r["F1"]]], fmt="o", ms=8, color=col,
                     ecolor=col, elinewidth=2, capsize=0, mec=SURFACE, mew=2, zorder=3)
-        # Points that (nearly) coincide share one stacked label instead of overprinting.
-        key = (round(np.log10(x) * 4), round(r["F1"] * 40))
-        labels.setdefault(key, [x, r["F1"]]).append(c)
-    for x, y, *names in labels.values():
-        ax.annotate("\n".join(names), (x, y), xytext=(8, 0), textcoords="offset points",
-                    fontsize=9, color=INK, va="center")
+        pts.append((np.log10(x), r["F1"], x, c))
+    # Nearby points share one stacked label (sorted by F1, with values) instead of overprinting.
+    clusters: list[list] = []
+    for p in pts:
+        near = [g for g in clusters if any(abs(p[0] - q[0]) < 0.2 and abs(p[1] - q[1]) < 0.06 for q in g)]
+        merged = [p] + [q for g in near for q in g]
+        clusters = [g for g in clusters if g not in near] + [merged]
+    for g in clusters:
+        g.sort(key=lambda q: -q[1])
+        text = g[0][3] if len(g) == 1 else "\n".join(f"{q[3]} ({q[1]:.2f})" for q in g)
+        lx, ly = max(q[0] for q in g), np.mean([q[1] for q in g])
+        # Label on the left when another point sits within a label's width to the right.
+        # (only if there is room on the left).
+        left = any(0 < q[0] - lx < 1.3 and abs(q[1] - ly) < 0.06 for q in pts if q not in g) \
+            and min(q[0] for q in g) - min(q[0] for q in pts) >= 1.3
+        anchor = min(q[2] for q in g) if left else max(q[2] for q in g)
+        ax.annotate(text, (anchor, ly), xytext=(-10 if left else 10, 0), textcoords="offset points",
+                    fontsize=9, color=INK, va="center", ha="right" if left else "left")
     ax.set_xscale("log")
+    lo_x, hi_x = min(q[2] for q in pts), max(q[2] for q in pts)
+    ax.set_xticks([v for v in (0.1, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000)
+                   if lo_x / 1.5 <= v <= hi_x * 1.5])
+    ax.xaxis.set_minor_formatter(NullFormatter())
     ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _: "0" if v <= 0.1 else f"{v:g}"))
     ax.set_xlabel("평균 LLM 호출 수 / 질의 (log, 0회는 0.1에 표시)")
     ax.set_ylabel("아파트 F1 (95% CI)")

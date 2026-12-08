@@ -11,14 +11,16 @@ Runs are resumable: queries already in the jsonl file are skipped, so the cost r
 is always the first (cold) run. Delete the file to re-run a config.
 
 Usage:
-    python eval/run_eval.py --configs keyword,optimized_cascade --split test
-    python eval/run_eval.py --configs unoptimized,rag_global --sample 40      # expensive configs on a subset
-    python eval/run_eval.py --configs all --mock --limit 10                   # offline smoke test
+    python eval/run_eval.py --split test                                        # team configs
+    python eval/run_eval.py --configs Baseline2_Unoptimized,Optimized_Large --sample 30   # expensive, subset
+    python eval/run_eval.py --configs all --mock --limit 10                     # offline smoke test
 """
 from __future__ import annotations
 
 import argparse
 import json
+import os
+import tempfile
 import time
 import traceback
 from pathlib import Path
@@ -30,22 +32,39 @@ from semop import (CostTracker, LLMClient, ParsedQuery, QueryParser, build_basel
                    build_baseline2_unoptimized, build_baseline_rag, build_optimized)
 
 DEFAULT_CONDITION = ParsedQuery().semantic_condition
-CONFIGS = ["keyword", "rag_global", "rag_pushdown", "unoptimized",
-           "optimized_small", "optimized_large", "optimized_cascade", "optimized_cascade_cached"]
+# Team configs use the pipeline names of semop/domain.py and the settings of
+# scripts/run_rag_benchmark.py: RAG judged by the large model with k=20 (global) / k=5
+# (pushdown); cascade band 0.3-0.7 with summary, cold run on an empty per-query cache
+# followed by a warm re-run (warm_* fields = the team's "Optimized_Cached").
+TEAM_CONFIGS = ["Baseline1_Keyword", "Baseline_RAG_Global", "Baseline_RAG_Pushdown",
+                "Optimized_Pushdown", "Optimized_Cascade"]
+# Extra analysis configs: no-pushdown cost, large model alone, wide cascade band (0.2-0.9),
+# and cache reuse across queries.
+EXTRA_CONFIGS = ["Baseline2_Unoptimized", "Optimized_Large", "Optimized_Cascade_Wide",
+                 "Optimized_Cascade_Wide_Cached"]
+CONFIGS = TEAM_CONFIGS + EXTRA_CONFIGS
+TEAM_RAG = {"Baseline_RAG_Global": (False, 20), "Baseline_RAG_Pushdown": (True, 5)}
+WARM_CONFIGS = {"Optimized_Cascade"}
+CACHED_CONFIGS = {"Optimized_Cascade_Wide_Cached"}
 
 
 def build(cfg: str, pq: ParsedQuery, client, a, tracker: CostTracker, data_dir: str):
     common = dict(top_k=a.top_k, tracker=tracker)
-    if cfg == "keyword":
+    if cfg == "Baseline1_Keyword":
         return build_baseline1_keyword(pq, walking_data_dir=data_dir, **common)
-    if cfg in ("rag_global", "rag_pushdown"):
-        return build_baseline_rag(pq, client, model=a.small_model, embed_model=a.embed_model,
-                                  top_k_retrieve=a.rag_k, pushdown=cfg == "rag_pushdown", **common)
-    if cfg == "unoptimized":
+    if cfg in TEAM_RAG:
+        pushdown, k = TEAM_RAG[cfg]
+        return build_baseline_rag(pq, client, model=a.large_model, embed_model=a.embed_model,
+                                  top_k_retrieve=k, pushdown=pushdown, **common)
+    if cfg == "Optimized_Cascade":
+        return build_optimized(pq, client, model=a.small_model, cascade_model=a.large_model,
+                               lo=0.30, hi=0.70, with_summary=True, max_workers=a.workers,
+                               walking_data_dir=data_dir, **common)
+    if cfg == "Baseline2_Unoptimized":
         return build_baseline2_unoptimized(pq, client, model=a.small_model, max_workers=a.workers,
                                            walking_data_dir=data_dir, **common)
-    model = a.large_model if cfg == "optimized_large" else a.small_model
-    cascade = a.large_model if cfg.startswith("optimized_cascade") else None
+    model = a.large_model if cfg == "Optimized_Large" else a.small_model
+    cascade = a.large_model if cfg.startswith("Optimized_Cascade_Wide") else None
     return build_optimized(pq, client, model=model, cascade_model=cascade, max_workers=a.workers,
                            walking_data_dir=data_dir, **common)
 
@@ -92,6 +111,10 @@ def survivors(res) -> set:
 
 def run_one(cfg, q, gold, tables, client, a) -> dict:
     tracker = CostTracker()
+    tmp = None
+    if cfg in WARM_CONFIGS and not a.mock:
+        tmp = tempfile.TemporaryDirectory()
+        client = LLMClient(cache_path=os.path.join(tmp.name, "cache.sqlite"), use_cache=True)
     client.tracker = tracker
     gold_slots = json.loads(q["slots"])
     pq = QueryParser.parse_rule(q["query"]) if a.parser == "rule" else \
@@ -104,8 +127,10 @@ def run_one(cfg, q, gold, tables, client, a) -> dict:
            all(v for k, v in sm.items() if k != "park")}
 
     t0 = time.perf_counter()
+    pipe = None
     try:
-        res = build(cfg, pq, client, a, tracker, a.data_dir).run(tables, verbose=False)
+        pipe = build(cfg, pq, client, a, tracker, a.data_dir)
+        res = pipe.run(tables, verbose=False)
         err = None
     except Exception as e:  # keep going; the failure itself is a result
         res, err = None, f"{type(e).__name__}: {e}"
@@ -138,6 +163,21 @@ def run_one(cfg, q, gold, tables, client, a) -> dict:
                 "output_tokens": tot.get("output_tokens", 0), "total_tokens": tot.get("total_tokens", 0),
                 "llm_time_s": tot.get("llm_time_s", 0.0),
                 "calls_by_model": {r["model"]: r["llm_calls"] for r in tracker.summary(by="model")}})
+
+    if tmp is not None:
+        # Warm re-run of the same query on the cache filled by the cold run.
+        if err is None:
+            warm = CostTracker()
+            client.tracker = warm
+            pipe.tracker = warm
+            t1 = time.perf_counter()
+            pipe.run(tables, verbose=False)
+            w = warm.summary()[0] if warm.records else {}
+            rec.update({"warm_wall_s": round(time.perf_counter() - t1, 2),
+                        "warm_llm_calls": w.get("llm_calls", 0),
+                        "warm_cache_hits": w.get("cache_hits", 0),
+                        "warm_total_tokens": w.get("total_tokens", 0)})
+        tmp.cleanup()
     return rec
 
 
@@ -160,8 +200,8 @@ def select_queries(qs: pd.DataFrame, a) -> pd.DataFrame:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--configs", default="keyword,optimized_cascade",
-                    help=f"comma list or 'all': {','.join(CONFIGS)}")
+    ap.add_argument("--configs", default="team",
+                    help=f"'team', 'all' or comma list of: {','.join(CONFIGS)}")
     ap.add_argument("--data-dir", default=str(DEFAULT_DATA_DIR))
     ap.add_argument("--queries", default=str(EVAL_DIR / "queries.csv"))
     ap.add_argument("--gold", default=str(EVAL_DIR / "gold.jsonl"))
@@ -175,14 +215,13 @@ def main():
     ap.add_argument("--small-model", default="qwen3.5:2b")
     ap.add_argument("--large-model", default="qwen3.5:9b")
     ap.add_argument("--embed-model", default="bge-m3")
-    ap.add_argument("--rag-k", type=int, default=10)
     ap.add_argument("--top-k", type=int, default=10)
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--mock", action="store_true", help="offline deterministic mock LLM (smoke test)")
     ap.add_argument("--out-dir", default=str(ROOT / "results" / "eval"))
     a = ap.parse_args()
 
-    cfgs = CONFIGS if a.configs == "all" else a.configs.split(",")
+    cfgs = {"all": CONFIGS, "team": TEAM_CONFIGS}.get(a.configs) or a.configs.split(",")
     unknown = set(cfgs) - set(CONFIGS)
     if unknown:
         ap.error(f"unknown configs: {sorted(unknown)}")
@@ -203,10 +242,10 @@ def main():
             import sys
             sys.path.insert(0, str(ROOT / "tests"))
             from test_domain import DeterministicMockClient
-            client = DeterministicMockClient(CostTracker(), use_cache=cfg.endswith("_cached"))
+            client = DeterministicMockClient(CostTracker(), use_cache=cfg in CACHED_CONFIGS)
             a.embed_model = None   # RAGFilter falls back to TF-IDF retrieval
         else:
-            cache = str(out_dir / f"cache_{cfg}.sqlite") if cfg.endswith("_cached") else None
+            cache = str(out_dir / f"cache_{cfg}.sqlite") if cfg in CACHED_CONFIGS else None
             client = LLMClient(cache_path=cache, use_cache=cache is not None)
         todo = qs[~qs["qid"].isin(done)]
         print(f"[{cfg}] {len(done)} done, {len(todo)} to run")

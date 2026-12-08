@@ -99,8 +99,13 @@ def render(s: dict, form: str) -> str:
         return head + _hosp_text(hosp, "B")
     cond = _cond_phrase(tags, f)
     if park["mode"] == "walk":
-        cross = " 횡단보도는 건너지 않았으면 해." if park["avoid_crossings"] else ""
-        ptxt = f" {cond} 공원까지 걸어서 {_dist_text(park['dist_m'], 'B')} 안쪽이어야 하고{cross}"
+        dist = _dist_text(park["dist_m"], "B")
+        if park["avoid_crossings"]:
+            ptxt = f" {cond} 공원까지 걸어서 {dist} 안쪽이어야 하고 횡단보도는 건너지 않았으면 해."
+        elif hosp:
+            ptxt = f" {cond} 공원까지 걸어서 {dist} 안쪽이어야 하고"
+        else:
+            ptxt = f" {cond} 공원까지 걸어서 {dist} 안쪽이면 돼."
     else:
         ptxt = f" 공원은 {_dist_text(park['dist_m'], 'B')} 이내에 {cond} 곳이면 돼."
     return head + ptxt + _hosp_text(hosp, "B")

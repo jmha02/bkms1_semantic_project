@@ -48,6 +48,22 @@
 - 비용: LLM 호출 수, 입력·출력 토큰, 실행시간, 캐시 히트, 실패 수, 모델별 호출 수(cascade 승급률)
 - 통계: 질의 부트스트랩 95% CI, 기준 설정 대비 쌍대 ΔF1(승/패/무)
 
+## 평가 설정
+
+설정 이름은 팀 코드(`semop/domain.py`)의 파이프라인 이름과 같아요. 팀 설정의 세부값은 `scripts/run_rag_benchmark.py`와 같아요.
+
+| 구분 | 설정 | 내용 |
+|---|---|---|
+| 팀 설정 (`--configs team`) | `Baseline1_Keyword` | 키워드 규칙으로 공원 판정, LLM 없음 |
+| | `Baseline_RAG_Global` | 공원 전체에서 검색해 상위 20개를 9b로 판정 |
+| | `Baseline_RAG_Pushdown` | 관계형 조건을 먼저 적용한 뒤 상위 5개를 9b로 판정 |
+| | `Optimized_Pushdown` | 최적화 파이프라인, 2b로 판정 |
+| | `Optimized_Cascade` | 2b로 판정하고 불확실 구간(0.3~0.7)만 9b로 넘김, 요약 포함. 질의마다 빈 캐시로 첫 실행(cold)한 뒤 재실행(warm)해서 `warm_*` 필드에 기록 (팀 표의 `Optimized_Cached`) |
+| 추가 분석 | `Baseline2_Unoptimized` | 공원 전체를 LLM으로 판정 (pushdown 효과 비교) |
+| | `Optimized_Large` | 9b 단독 (모델 크기 비교) |
+| | `Optimized_Cascade_Wide` | 불확실 구간 0.2~0.9 (임계값 비교) |
+| | `Optimized_Cascade_Wide_Cached` | 질의 간 캐시 재사용 |
+
 ## 실행 순서
 
 ```bash
@@ -55,26 +71,26 @@ conda activate semop
 python eval/make_queries.py          # queries.csv (200개, seed 고정)
 python eval/build_gold.py            # gold.jsonl
 
-# 1) 저렴한 설정은 test 전체(150개)
-python eval/run_eval.py --configs keyword,rag_pushdown,optimized_small,optimized_cascade --split test
-# 2) 비싼 설정은 유형별로 고르게 뽑은 부분집합
-python eval/run_eval.py --configs unoptimized,optimized_large,rag_global --split test --sample 30
-# 3) 캐시 효과(질의 간 재사용)
-python eval/run_eval.py --configs optimized_cascade_cached --split test
+# 1) 팀 설정, test 전체(156개). Baseline_RAG_Global은 2)의 부분집합으로 돌려요.
+python eval/run_eval.py --configs Baseline1_Keyword,Baseline_RAG_Pushdown,Optimized_Pushdown,Optimized_Cascade --split test
+# 2) 비싼 설정은 유형별로 고르게 뽑은 부분집합(22개)
+python eval/run_eval.py --configs Baseline_RAG_Global,Baseline2_Unoptimized,Optimized_Large --split test --sample 30
+# 3) 임계값 비교와 질의 간 캐시 재사용
+python eval/run_eval.py --configs Optimized_Cascade_Wide,Optimized_Cascade_Wide_Cached --split test
 
-python eval/analyze_eval.py --ref optimized_cascade
-# 부분집합 설정끼리만 비교하려면:
-python eval/analyze_eval.py --configs unoptimized,optimized_large,optimized_cascade,keyword --ref optimized_cascade
+# 메인 표 (results/eval/)
+python eval/analyze_eval.py --configs Baseline1_Keyword,Baseline_RAG_Pushdown,Optimized_Pushdown,Optimized_Cascade
+# 부분집합 비교, cascade 비교: 비교할 jsonl을 링크해 둔 폴더를 따로 분석해요.
+python eval/analyze_eval.py --results-dir results/eval/subset
+python eval/analyze_eval.py --results-dir results/eval/cascade
 ```
 
 - 중간에 멈춰도 다시 실행하면 이어서 돌아가요. 이미 끝난 질의는 건너뛰어서 첫 실행(cold)의 비용이 보존됩니다.
 - `--mock`: LLM 없이 전체 흐름만 점검하는 옵션이에요. 결과는 `results/eval/mock/`에 저장돼요.
-- **예상 소요 시간** (로컬 qwen3.5 기준, 질의 3개로 측정):
-  - keyword: 0초
-  - optimized_small: 약 30초/질의
-  - optimized_cascade: 약 45초/질의
-  - 그래서 test 150개를 cascade로 돌리면 약 2시간이에요.
-  - unoptimized는 공원 전체에 대해 LLM을 호출하므로 질의당 약 400회 호출이에요. 반드시 `--sample`로 줄여서 돌리세요.
+- **실제 소요 시간** (로컬 qwen3.5, 질의당 평균):
+  - Baseline1_Keyword 0.2초, Baseline_RAG_Pushdown 3.6초, Baseline_RAG_Global 19초
+  - Optimized_Pushdown 17초, Optimized_Cascade 21초, Optimized_Large 78초
+  - Baseline2_Unoptimized 약 8분 (질의당 LLM 452회). 반드시 `--sample`로 줄여서 돌리세요.
 
 ## 해석할 때 주의할 점 (발표 '한계'에 포함 권장)
 
