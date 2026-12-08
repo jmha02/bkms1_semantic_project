@@ -71,15 +71,15 @@ conda activate semop
 python eval/make_queries.py          # queries.csv (200개, seed 고정)
 python eval/build_gold.py            # gold.jsonl
 
-# 1) 팀 설정, test 전체(156개). Baseline_RAG_Global은 2)의 부분집합으로 돌려요.
-python eval/run_eval.py --configs Baseline1_Keyword,Baseline_RAG_Pushdown,Optimized_Pushdown,Optimized_Cascade --split test
+# 1) 팀 설정 5개, test 전체(156개)
+python eval/run_eval.py --split test
 # 2) 비싼 설정은 유형별로 고르게 뽑은 부분집합(22개)
-python eval/run_eval.py --configs Baseline_RAG_Global,Baseline2_Unoptimized,Optimized_Large --split test --sample 30
+python eval/run_eval.py --configs Baseline2_Unoptimized,Optimized_Large --split test --sample 30
 # 3) 임계값 비교와 질의 간 캐시 재사용
 python eval/run_eval.py --configs Optimized_Cascade_Wide,Optimized_Cascade_Wide_Cached --split test
 
 # 메인 표 (results/eval/)
-python eval/analyze_eval.py --configs Baseline1_Keyword,Baseline_RAG_Pushdown,Optimized_Pushdown,Optimized_Cascade
+python eval/analyze_eval.py --configs Baseline1_Keyword,Baseline_RAG_Global,Baseline_RAG_Pushdown,Optimized_Pushdown,Optimized_Cascade
 # 부분집합(22개) 비교
 python eval/analyze_eval.py --configs Baseline1_Keyword,Baseline_RAG_Global,Baseline_RAG_Pushdown,Baseline2_Unoptimized,Optimized_Pushdown,Optimized_Large,Optimized_Cascade --out-dir results/eval/subset
 # cascade 임계값·캐시 비교
@@ -89,7 +89,7 @@ python eval/analyze_eval.py --configs Optimized_Pushdown,Optimized_Cascade,Optim
 - 중간에 멈춰도 다시 실행하면 이어서 돌아가요. 이미 끝난 질의는 건너뛰어서 첫 실행(cold)의 비용이 보존됩니다.
 - `--mock`: LLM 없이 전체 흐름만 점검하는 옵션이에요. 결과는 `results/eval/mock/`에 저장돼요.
 - **실제 소요 시간** (로컬 qwen3.5, 질의당 평균):
-  - Baseline1_Keyword 0.2초, Baseline_RAG_Pushdown 3.6초, Baseline_RAG_Global 19초
+  - Baseline1_Keyword 0.2초, Baseline_RAG_Pushdown 3.6초, Baseline_RAG_Global 16초
   - Optimized_Pushdown 17초, Optimized_Cascade 21초, Optimized_Large 78초
   - Baseline2_Unoptimized 약 8분 (질의당 LLM 452회). 반드시 `--sample`로 줄여서 돌리세요.
 

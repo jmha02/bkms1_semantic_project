@@ -4,7 +4,7 @@ Inter-annotator agreement for the park ground-truth labels (Cohen's kappa per fi
 1) Export a blank sheet for a second annotator (same parks, labels removed):
     python eval/label_agreement.py make-sheet --n 50 --out eval/label_sheet_annotator2.csv
 2) After both annotators filled their sheets (or annotator 1 = park_ground_truth.csv):
-    python eval/label_agreement.py score --a data/seoul/park_ground_truth.csv --b eval/label_sheet_annotator2.csv
+    python eval/label_agreement.py score --a data/seoul/park_ground_truth.csv --b eval/label_sheet_annotator2.xlsx  (.csv also works)
 
 Report kappa per field; disagreements are written next to --b for adjudication.
 """
@@ -21,7 +21,8 @@ FIELDS = ["has_water", "has_walking_trail", "has_rest_area", "slope_level", "sen
 
 def norm(v):
     s = str(v).strip().lower()
-    return {"true": "T", "1": "T", "o": "T", "y": "T", "false": "F", "0": "F", "x": "F", "n": "F"}.get(s, s)
+    return {"true": "T", "t": "T", "1": "T", "o": "T", "y": "T",
+            "false": "F", "f": "F", "0": "F", "x": "F", "n": "F"}.get(s, s)
 
 
 def cohen_kappa(a: list, b: list) -> float:
@@ -57,8 +58,9 @@ def main():
         print(f"Wrote {len(sheet)} parks to {args.out} (fill T/F; slope_level = 평지/완만/급경사/정보없음)")
         return
 
-    a = pd.read_csv(args.a, dtype={"park_id": str})
-    b = pd.read_csv(args.b, dtype={"park_id": str})
+    read = lambda p: pd.read_excel(p, dtype={"park_id": str}) if p.endswith(".xlsx") \
+        else pd.read_csv(p, dtype={"park_id": str})
+    a, b = read(args.a), read(args.b)
     mg = a.merge(b, on="park_id", suffixes=("_a", "_b"))
     rows, dis = [], []
     for f in FIELDS:
@@ -72,7 +74,7 @@ def main():
     res = pd.DataFrame(rows)
     print(res.round(3).to_string(index=False))
     print("kappa: <0.4 낮음, 0.4-0.6 보통, 0.6-0.8 상당, >0.8 거의 완전 일치 (Landis & Koch)")
-    out = args.b.replace(".csv", "_disagreements.csv")
+    out = args.b.rsplit(".", 1)[0] + "_disagreements.csv"
     pd.DataFrame(dis).to_csv(out, index=False, encoding="utf-8-sig")
     print(f"{len(dis)} disagreements -> {out}")
 
