@@ -80,7 +80,7 @@ def test_query_parser_rule_extracts_korean_constraints():
 def test_pipelines_work_without_hospital_constraint():
     ds = make_sample_dataset()
     tables = {"apartments": ds.apartments, "parks": ds.parks, "hospitals": ds.hospitals}
-    pq = QueryParser().parse_rule("관악구 10억 이하 100m 이내 공원 아파트")
+    pq = QueryParser().parse_rule("관악구 10억 이하 100m 이내 산책과 휴식에 적합한 공원 아파트")
     pq.hospital_max_dist_m = None
 
     r1 = build_baseline1_keyword(pq, tracker=CostTracker()).run(tables, verbose=False)
@@ -124,7 +124,8 @@ def test_baseline1_vs_baseline2_vs_optimized_end_to_end():
     ds = make_sample_dataset()
     tables = {"apartments": ds.apartments, "parks": ds.parks, "hospitals": ds.hospitals}
     pq = QueryParser().parse_rule(
-        "서울시 관악구에서 10억 원 이하의 아파트 중 100m 이내에 공원이 있고, 10km 이내에 대형병원이 있는 아파트를 추천해줘."
+        "서울시 관악구에서 10억 원 이하의 아파트 중 100m 이내에 산책과 휴식에 적합한 공원이 있고, "
+        "10km 이내에 대형병원이 있는 아파트를 추천해줘."
     )
 
     # Baseline 1: keyword matching includes trap parks (A04/A05) -> lower precision

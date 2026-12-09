@@ -543,6 +543,8 @@ def _compute_relevant_apts(tables: dict[str, pd.DataFrame], gt: pd.DataFrame, qu
         hosps = SQLFilter("is_large = true").run(tables["hospitals"]) if pq.require_large_hospital else tables["hospitals"]
         jh = SpatialJoin(pq.hospital_max_dist_m, right_prefix="hosp_").run(apts, hosps)
         apts = apts[apts["apt_id"].isin(set(jh["apt_id"]))].reset_index(drop=True)
+    if pq.park_max_dist_m is None:   # no park in the query -> every apartment that passed is relevant
+        return set(apts["apt_id"])
     good_park_ids = set(gt[gt["suitable"].astype(bool)]["park_id"].astype(str))
     good_parks = tables["parks"][tables["parks"]["park_id"].astype(str).isin(good_park_ids)]
     jp = SpatialJoin(pq.park_max_dist_m, right_prefix="park_").run(apts, good_parks)
