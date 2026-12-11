@@ -18,6 +18,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from dataclasses import asdict
 import json
 import os
 import tempfile
@@ -29,7 +30,8 @@ import pandas as pd
 
 from common import DEFAULT_DATA_DIR, EVAL_DIR, ROOT, load_eval_tables, read_jsonl
 from semop import (CostTracker, LLMClient, ParsedQuery, QueryParser, build_baseline1_keyword,
-                   build_baseline2_unoptimized, build_baseline_rag, build_optimized)
+                   build_baseline2_unoptimized, build_baseline_rag, build_optimized,
+                   build_semantic_condition)
 
 DEFAULT_CONDITION = ParsedQuery().semantic_condition
 # Team configs use the pipeline names of semop/domain.py and the settings of
@@ -69,15 +71,34 @@ def build(cfg: str, pq: ParsedQuery, client, a, tracker: CostTracker, data_dir: 
                            walking_data_dir=data_dir, **common)
 
 
+def from_gold_slots(slots, query):
+    """Oracle conditions isolate operator quality from parser quality (not E2E).
+
+    Uses the same `build_semantic_condition` helper as `QueryParser.parse_rule` so that
+    gold-slot vs rule-parser differences reflect parser accuracy rather than prompt wording.
+    """
+    park, hospital = slots['park'], slots['hospital']
+    pq = ParsedQuery(district=slots['district'], max_price_manwon=slots['max_price_manwon'],
+                     raw_query=query, park_required=park is not None, parser_source='gold',
+                     semantic_tags=list(slots['tags']), hospital_max_dist_m=None,
+                     require_large_hospital=False,
+                     semantic_condition=build_semantic_condition(slots['tags']))
+    if park:
+        pq.park_max_dist_m = park['dist_m']
+        pq.park_max_walk_m = park['dist_m'] if park['mode'] == 'walk' else None
+        pq.avoid_crossings = park['avoid_crossings']
+    if hospital:
+        pq.hospital_max_dist_m = hospital['dist_m']
+        pq.require_large_hospital = hospital['large']
+    return pq
+
+
 def parsed_slots(pq: ParsedQuery) -> dict:
-    cond = pq.semantic_condition
-    tags = [] if cond == DEFAULT_CONDITION else \
-        [t for t, k in (("water", "수변"), ("walkenv", "보행환경"), ("senior", "고령자")) if k in cond]
+    tags = pq.semantic_tags
     walk = pq.park_max_walk_m is not None
     return {
         "district": pq.district, "max_price_manwon": pq.max_price_manwon,
-        # The service always applies a park condition, so "no park" is never parsed.
-        "park": {"mode": "walk" if walk else "straight",
+            "park": None if not pq.park_required else {"mode": "walk" if walk else "straight",
                  "dist_m": float(pq.park_max_walk_m if walk else pq.park_max_dist_m),
                  "avoid_crossings": bool(pq.avoid_crossings)},
         "tags": sorted(tags),
@@ -117,25 +138,42 @@ def run_one(cfg, q, gold, tables, client, a) -> dict:
         client = LLMClient(cache_path=os.path.join(tmp.name, "cache.sqlite"), use_cache=True)
     client.tracker = tracker
     gold_slots = json.loads(q["slots"])
-    pq = QueryParser.parse_rule(q["query"]) if a.parser == "rule" else \
-        QueryParser().parse(q["query"], client=client, model=a.small_model)
+    parse_start = time.perf_counter()
+    parse_error = None
+    try:
+        pq = (from_gold_slots(gold_slots, q["query"]) if a.parser == "gold" else
+              QueryParser.parse_rule(q["query"]) if a.parser == "rule" else
+              QueryParser().parse(q["query"], client=client, model=getattr(a, "parser_model", a.small_model), strategy=getattr(a, "parser_strategy", "grounded")))
+    except Exception as exc:
+        parse_error = f"{type(exc).__name__}: {exc}"
+        pq = ParsedQuery(parser_source="failed")
+    parse_wall = time.perf_counter() - parse_start
     pslots = parsed_slots(pq)
-    sm = slot_match(pslots, gold_slots)
+    sm = slot_match(pslots, gold_slots) if parse_error is None else {k: False for k in pslots}
     rec = {"config": cfg, "qid": q["qid"], "group": q["group"], "form": q["form"],
            "category": q["category"], "split": q["split"], "parsed_slots": pslots,
-           "slot_match": sm, "parse_ok": all(sm.values()) if gold_slots["park"] else
-           all(v for k, v in sm.items() if k != "park")}
+           "parser": a.parser,
+           "parser_strategy": getattr(a, "parser_strategy", "grounded") if a.parser == "llm" else None,
+           "intent": asdict(pq.intent) if pq.intent else None,
+           "parser_error": parse_error, "parser_wall_s": parse_wall,
+           "parser_calls": sum(not r.cached for r in tracker.records),
+           "parser_tokens": sum(r.prompt_tokens + r.output_tokens for r in tracker.records),
+           "defaults_applied": pq.defaults_applied, "parse_warnings": pq.parse_warnings,
+           "slot_match": sm, "parse_ok": all(sm.values())}
 
     t0 = time.perf_counter()
     pipe = None
     try:
+        if parse_error:
+            raise ValueError(parse_error)
         pipe = build(cfg, pq, client, a, tracker, a.data_dir)
         res = pipe.run(tables, verbose=False)
         err = None
     except Exception as e:  # keep going; the failure itself is a result
         res, err = None, f"{type(e).__name__}: {e}"
         traceback.print_exc()
-    rec["wall_s"] = round(time.perf_counter() - t0, 2)
+    rec["pipeline_wall_s"] = round(time.perf_counter() - t0, 2)
+    rec["wall_s"] = rec["pipeline_wall_s"] + parse_wall
     rec["error"] = err
 
     gold_apts = set(gold["gold_apts"])
@@ -150,6 +188,12 @@ def run_one(cfg, q, gold, tables, client, a) -> dict:
     for k in (1, 3, 5):
         top = ranked[:k]
         rec[f"P@{k}"] = (sum(x in gold_apts for x in top) / len(top)) if top else float(not gold_apts)
+
+    # An execution failure is not a correct empty answer, even if gold is empty.
+    if err is not None:
+        rec.update(precision=0.0, recall=0.0, f1=0.0, exact_match=False)
+        for k in (1, 3, 5):
+            rec[f"P@{k}"] = 0.0
 
     # Park-level confusion on gold candidate parks (meaningful when the parse is correct).
     acc = survivors(res) if res is not None else set()
@@ -211,7 +255,9 @@ def main():
     ap.add_argument("--categories", default=None)
     ap.add_argument("--sample", type=int, default=None, help="stratified subset of ~N queries")
     ap.add_argument("--limit", type=int, default=None)
-    ap.add_argument("--parser", choices=["rule", "llm"], default="rule")
+    ap.add_argument("--parser", choices=["rule", "llm", "gold"], default="rule")
+    ap.add_argument("--parser-strategy", choices=["grounded", "extract"], default="grounded")
+    ap.add_argument("--parser-model", default="qwen3.5:9b")
     ap.add_argument("--small-model", default="qwen3.5:2b")
     ap.add_argument("--large-model", default="qwen3.5:9b")
     ap.add_argument("--embed-model", default="bge-m3")
@@ -221,11 +267,14 @@ def main():
     ap.add_argument("--out-dir", default=str(ROOT / "results" / "eval"))
     a = ap.parse_args()
 
+    if a.mock and a.parser == "llm":
+        ap.error("--mock에는 --parser rule 또는 --parser gold를 명시하세요 (LLM 파서 검증은 실제 모델 필요).")
+
     cfgs = {"all": CONFIGS, "team": TEAM_CONFIGS}.get(a.configs) or a.configs.split(",")
     unknown = set(cfgs) - set(CONFIGS)
     if unknown:
         ap.error(f"unknown configs: {sorted(unknown)}")
-    out_dir = Path(a.out_dir) / ("mock" if a.mock else "")
+    out_dir = Path(a.out_dir) / (a.parser + ("_" + a.parser_strategy if a.parser == "llm" else "")) / ("mock" if a.mock else "")
     out_dir.mkdir(parents=True, exist_ok=True)
 
     tables = load_eval_tables(a.data_dir, scope=a.scope)

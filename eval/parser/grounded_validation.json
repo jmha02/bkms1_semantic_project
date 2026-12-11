@@ -1,0 +1,161 @@
+[
+  {
+    "id": "v01",
+    "query": "동작구 8억 2천만원 이하, 공원까지 직선 0.45km, 대학병원까지 1.5km 이내 아파트",
+    "expected": {
+      "district": "동작구",
+      "max_price_manwon": 82000,
+      "park_max_dist_m": 450,
+      "park_max_walk_m": null,
+      "hospital_max_dist_m": 1500,
+      "require_large_hospital": true
+    },
+    "semantic_contains": [],
+    "error": false,
+    "error_contains": [
+      "지원하지 않는 조건",
+      "선호",
+      "복수 자치구"
+    ]
+  },
+  {
+    "id": "v02",
+    "query": "성북구에서 병원은 상관없고 나무 그늘이 넉넉한 공원이 250m 이내인 아파트",
+    "expected": {
+      "district": "성북구",
+      "hospital_max_dist_m": null,
+      "park_max_dist_m": 250
+    },
+    "semantic_contains": [
+      "나무 그늘"
+    ],
+    "error": false,
+    "error_contains": [
+      "지원하지 않는 조건",
+      "선호",
+      "복수 자치구"
+    ]
+  },
+  {
+    "id": "v03",
+    "query": "나무 아래에서 산책하기 좋은 공원이 200m 이내인 아파트",
+    "expected": {
+      "park_max_walk_m": null,
+      "park_max_dist_m": 200
+    },
+    "semantic_contains": [
+      "산책하기 좋은"
+    ],
+    "error": false,
+    "error_contains": [
+      "지원하지 않는 조건",
+      "선호",
+      "복수 자치구"
+    ]
+  },
+  {
+    "id": "v04",
+    "query": "연못이 없는 공원이 직선 420m 이내인 아파트",
+    "expected": {
+      "park_max_dist_m": 420,
+      "park_max_walk_m": null,
+      "semantic_tags": []
+    },
+    "semantic_contains": [
+      "연못이 없는"
+    ],
+    "error": false,
+    "error_contains": [
+      "지원하지 않는 조건",
+      "선호",
+      "복수 자치구"
+    ]
+  },
+  {
+    "id": "v05",
+    "query": "중랑구에서 7,500만원 이하인 아파트",
+    "expected": {
+      "district": "중랑구",
+      "max_price_manwon": 7500,
+      "park_required": false,
+      "hospital_max_dist_m": null
+    },
+    "semantic_contains": [],
+    "error": false,
+    "error_contains": [
+      "지원하지 않는 조건",
+      "선호",
+      "복수 자치구"
+    ]
+  },
+  {
+    "id": "v06",
+    "query": "서울 아파트 추천해줘",
+    "expected": {
+      "district": null,
+      "park_required": false,
+      "hospital_max_dist_m": null,
+      "semantic_tags": []
+    },
+    "semantic_contains": [],
+    "error": false,
+    "error_contains": [
+      "지원하지 않는 조건",
+      "선호",
+      "복수 자치구"
+    ]
+  },
+  {
+    "id": "v07",
+    "query": "공원까지 횡단보도를 건너지 않고 도보 450m 이내인 아파트",
+    "expected": {
+      "park_max_walk_m": 450,
+      "avoid_crossings": true
+    },
+    "semantic_contains": [],
+    "error": false,
+    "error_contains": [
+      "지원하지 않는 조건",
+      "선호",
+      "복수 자치구"
+    ]
+  },
+  {
+    "id": "v08",
+    "query": "산책로가 폐쇄되지 않은 공원이 600m 이내인 아파트",
+    "expected": {
+      "park_max_dist_m": 600
+    },
+    "semantic_contains": [
+      "폐쇄되지 않은"
+    ],
+    "error": false,
+    "error_contains": [
+      "지원하지 않는 조건",
+      "선호",
+      "복수 자치구"
+    ]
+  },
+  {
+    "id": "v09",
+    "query": "매매가 7억 초과인 아파트",
+    "expected": {},
+    "semantic_contains": [],
+    "error": true,
+    "error_contains": [
+      "지원하지 않는 조건",
+      "지원하지 않는 가격"
+    ]
+  },
+  {
+    "id": "v10",
+    "query": "병원까지 도보 850m 이내인 아파트",
+    "expected": {},
+    "semantic_contains": [],
+    "error": true,
+    "error_contains": [
+      "지원하지 않는 조건",
+      "병원 도보"
+    ]
+  }
+]

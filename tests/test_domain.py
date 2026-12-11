@@ -1,4 +1,5 @@
 import pandas as pd
+import pytest
 
 from semop.domain import (
     QueryParser,
@@ -75,6 +76,93 @@ def test_query_parser_rule_extracts_korean_constraints():
     assert pq_jung.district == "중구"
     assert pq_jung.max_price_manwon == 120_000
     assert pq_jung.park_max_dist_m == 500.0
+
+
+@pytest.mark.parametrize("query, expected_hosp, expected_large, expected_tags", [
+    ("관악구 10억 이하, 800m 이내에 수변 산책 공원, 병원까지는 3km인 아파트", 3000.0, False, ["water"]),
+    ("강동구 12억 이하, 공원까지는 1km 보행환경이 좋은 곳, 대형병원까지도 5km 이내", 5000.0, True, ["walkenv"]),
+    ("은평구 8억 이하, 공원은 500m 이내 고령자가 이용하기 편한 곳, 병원에서는 2km 이내", 2000.0, False, ["senior"]),
+    ("송파구 18억 이하, 공원은 800m 이내에 수변 산책로가 있고 노인분들도 산책하기 좋은 곳, 병원까지는 2km", 2000.0, False, ["water", "senior"]),
+])
+def test_parse_rule_compound_particles_and_canonical_tags(query, expected_hosp, expected_large, expected_tags):
+    pq = QueryParser.parse_rule(query)
+    assert pq.hospital_max_dist_m == expected_hosp
+    assert pq.require_large_hospital is expected_large
+    assert pq.semantic_tags == expected_tags
+    assert pq.park_max_walk_m is None
+
+
+@pytest.mark.parametrize("synonym_phrase", [
+    "물가를 따라 걸을 수 있는",
+    "걷기 편한 길과 가게가 가까운",
+    "어르신이 다니기 편한",
+])
+def test_parse_rule_does_not_hardcode_test_synonyms(synonym_phrase):
+    pq = QueryParser.parse_rule(
+        f"관악구 10억 이하, 공원은 800m 이내에 {synonym_phrase} 곳이면 돼. 병원까지는 3km 이내면 좋겠어."
+    )
+    assert pq.hospital_max_dist_m == 3000.0
+    assert pq.semantic_tags == []
+
+
+def test_gold_slots_and_parse_rule_share_identical_semantic_condition(monkeypatch):
+    from pathlib import Path
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "eval"))
+    from run_eval import from_gold_slots
+
+    cases = [
+        ("산책과 휴식에 적합한", []),
+        ("수변 산책이 가능한", ["water"]),
+        ("보행환경이 좋은", ["walkenv"]),
+        ("고령자가 이용하기 편한", ["senior"]),
+        ("수변 산책이 가능하고 고령자가 이용하기 편한", ["water", "senior"]),
+        ("수변 산책이 가능하고 보행환경이 좋고 고령자가 이용하기 편한", ["water", "walkenv", "senior"]),
+    ]
+    for phrase, tags in cases:
+        q = f"관악구 10억 이하, 800m 이내에 {phrase} 공원이 있는 아파트"
+        pq_rule = QueryParser.parse_rule(q)
+        slots = {
+            "district": "관악구", "max_price_manwon": 100000,
+            "park": {"mode": "straight", "dist_m": 800.0, "avoid_crossings": False},
+            "tags": tags, "hospital": None,
+        }
+        pq_gold = from_gold_slots(slots, q)
+        assert pq_rule.semantic_tags == tags
+        assert pq_rule.semantic_condition == pq_gold.semantic_condition
+
+
+def test_baseline2_and_optimized_send_identical_llm_prompts_and_schemas():
+    """R4 fairness check: Pushdown+Dedup must send identical LLM prompts/schemas per park."""
+    class RecordingMockClient(DeterministicMockClient):
+        def __init__(self, tracker: CostTracker):
+            super().__init__(tracker, use_cache=False)
+            self.calls: list[tuple[str, str, str | None, dict | None]] = []
+
+        def chat(self, prompt, model, system=None, schema=None, **kwargs):
+            self.calls.append((self.tracker.current_op, prompt, system, schema))
+            return super().chat(prompt, model, system=system, schema=schema, **kwargs)
+
+    ds = make_sample_dataset()
+    tables = {"apartments": ds.apartments, "parks": ds.parks, "hospitals": ds.hospitals}
+    pq = QueryParser.parse_rule(
+        "서울시 관악구에서 10억 원 이하의 아파트 중 100m 이내에 공원이 있고, 10km 이내에 대형병원이 있는 아파트를 추천해줘."
+    )
+
+    t2, t3 = CostTracker(), CostTracker()
+    c2, c3 = RecordingMockClient(t2), RecordingMockClient(t3)
+    r2 = build_baseline2_unoptimized(pq, c2, model="small", max_workers=1, tracker=t2).run(tables, verbose=False)
+    r3 = build_optimized(pq, c3, model="small", max_workers=1, tracker=t3).run(tables, verbose=False)
+
+    assert set(r2["score_rank"]["apt_id"]) == set(r3["score_rank"]["apt_id"])
+
+    b2_extract = {(p, s, str(sc)) for _, p, s, sc in c2.calls if sc and "has_water" in (sc.get("properties") or {})}
+    opt_extract = {(p, s, str(sc)) for _, p, s, sc in c3.calls if sc and "has_water" in (sc.get("properties") or {})}
+    assert len(opt_extract) > 0 and opt_extract.issubset(b2_extract)
+    assert all("park_has_water" not in p and "park_has_water" not in sc for p, _, sc in opt_extract)
+
+    b2_filter = {(p, s, str(sc)) for _, p, s, sc in c2.calls if sc and "answer" in (sc.get("properties") or {})}
+    opt_filter = {(p, s, str(sc)) for _, p, s, sc in c3.calls if sc and "answer" in (sc.get("properties") or {})}
+    assert len(opt_filter) > 0 and opt_filter.issubset(b2_filter)
 
 
 def test_pipelines_work_without_hospital_constraint():

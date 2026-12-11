@@ -1,0 +1,18 @@
+{
+  "unoptimized_llm_field_names": [
+    "has_water",
+    "has_walking_trail",
+    "has_rest_area",
+    "slope_level",
+    "senior_friendly"
+  ],
+  "optimized_llm_field_names": [
+    "park_has_water",
+    "park_has_walking_trail",
+    "park_has_rest_area",
+    "park_slope_level",
+    "park_senior_friendly"
+  ],
+  "schema_identical": false,
+  "interpretation": "Only one diagnostic query was compared. Different LLM schemas and field documentation confound a pure operator-order comparison; the observed quality difference cannot be attributed to pushdown alone."
+}

@@ -87,7 +87,7 @@ python eval/analyze_eval.py --configs Optimized_Pushdown,Optimized_Cascade,Optim
 ```
 
 - 중간에 멈춰도 다시 실행하면 이어서 돌아가요. 이미 끝난 질의는 건너뛰어서 첫 실행(cold)의 비용이 보존됩니다.
-- `--mock`: LLM 없이 전체 흐름만 점검하는 옵션이에요. 결과는 `results/eval/mock/`에 저장돼요.
+- `--mock`: LLM 없이 전체 흐름만 점검하는 옵션이에요. 결과는 `results/eval/<parser>/mock/`에 저장돼요.
 - **실제 소요 시간** (로컬 qwen3.5, 질의당 평균):
   - Baseline1_Keyword 0.2초, Baseline_RAG_Pushdown 3.6초, Baseline_RAG_Global 16초
   - Optimized_Pushdown 17초, Optimized_Cascade 21초, Optimized_Large 78초
@@ -98,5 +98,36 @@ python eval/analyze_eval.py --configs Optimized_Pushdown,Optimized_Cascade,Optim
 1. **정답 라벨의 신뢰도.** `park_ground_truth.csv` 226행은 모두 `verified` 상태예요. 다만 초안은 qwen3.5:9b가 만들었기 때문에(시스템과 같은 모델 계열) 검수 방식을 함께 적어 주세요. `label_agreement.py`로 50행을 2인이 독립 라벨링해 κ를 보고하면 정답 신뢰도를 수치로 보여줄 수 있어요.
 2. **양성 공원 수** (226개 중): 기본 조건 120, 수변 77, 보행환경 134, 고령 138이에요. 라벨 범위(`--scope labeled`) 밖의 공원은 평가에 포함되지 않아요.
 3. **RAG 베이스라인은 도보(보행망) 조건을 적용하지 않아요.** `build_baseline_rag`에 walking 처리가 없어요. C4에서 RAG가 지는 건 RAG 자체의 약점이 아니라 구현 범위 차이예요. RAG와 비교할 때는 C4를 빼고 보세요.
-4. **C5(정량 전용)는 서비스가 지원하지 않는 유형이에요.** 파서가 항상 기본 공원 조건을 붙이기 때문에 F1이 낮게 나오는 게 정상이에요. 라우팅 한계로 분석하면 됩니다.
-5. **이미 발견된 파서 버그:** "대형병원**까지는** 3km"처럼 '까지는'이 붙으면 병원 거리를 읽지 못하고 기본값 10km를 써요. 그래서 B 표현의 병원 슬롯 정확도가 18~59%로 떨어져요(유형별).
+4. **C5(정량 전용)는 파서별 동작을 구분해야 합니다.** `--parser gold`/`--parser llm` 경로는 공원 요구가 없으면 공원 단계를 생략(`_quantitative_only`)합니다. 기본 규칙 경로(`--parser rule`)는 항상 기본 공원 조건을 적용하므로 `no_park_unsupported`로 분리 집계합니다.
+5. **조사 파싱 버그는 수정됐고, 동의어(`R_synonym`)는 규칙 파서 한계로 유지합니다.** `병원까지는 3km`를 10km로 읽던 정규식 누락(`_PLACE_PARTICLE`)을 수정해 B 표현 병원 조건이 정상화됐습니다. 반면 `R_synonym` 20개(전부 test split)는 test 누수를 막기 위해 규칙 사전에 하드코딩하지 않았습니다.
+6. **최적화 전후(R4) 공정 비교 통제.** `SemExtract(..., output_prefix="park_")`를 도입해 `Baseline2_Unoptimized`와 `Optimized`가 LLM에 완전히 동일한 프롬프트·JSON 스키마를 전달하도록 통일했습니다. 또한 `--parser gold`와 `--parser rule`이 공통 `build_semantic_condition`을 사용해 조건 문구 차이에 의한 교란을 제거했습니다.
+
+
+### 파서 분리 평가
+
+기본 파서는 `--parser rule`입니다. `--parser gold`는 정답 슬롯을 직접 사용하여 앞단 파서 오류와 분리된 **Semantic Operator 및 최적화 자체 성능(R1~R5 핵심)**을 측정하고, `--parser llm`은 근거 기반 LLM 파서 프로토타입을 비교합니다.
+결과는 `results/eval/<parser>/` 아래에 저장하므로 서로 다른 파서 실행이 재개 처리에서 섞이지 않습니다.
+`--mock`에는 `--parser rule`(기본) 또는 `--parser gold`를 사용하세요.
+
+```bash
+python eval/run_eval.py --parser gold --split test   # Semantic Operator·최적화 분리 평가
+python eval/run_eval.py --parser rule --split test   # End-to-End 자연어 평가 (기본)
+python eval/run_eval.py --parser llm --split dev     # 실험용 LLM 파서 비교
+python eval/run_eval.py --mock --parser gold --limit 2
+```
+
+슬롯 비교는 `semantic_tags`와 `park_required`를 직접 사용합니다. 생성 문장 속 키워드는 검사하지 않습니다.
+`parser_error`, `parser_wall_s`, `parser_calls`, `parser_tokens`, `defaults_applied`,
+`parse_warnings`를 기록하고, 파싱 실패도 누락하지 않고 실패 결과로 남깁니다.
+총 호출·토큰·wall time에는 파싱 비용이 포함되며 `pipeline_wall_s`로 연산 시간도 구분합니다.
+기존 동의어 20개는 회귀 집합으로 사용하고, 실제 LLM 파서의 성능은 새 표현 및 부정·조건 생략·복합 단위가 포함된 별도 집합에서 검증해야 합니다.
+
+
+LLM 파서 전략은 `--parser-strategy grounded`(기본, 원문 후보 제한) 또는 `extract`(기존 추출)로 비교합니다. LLM 결과는 `results/eval/llm_grounded/`, `results/eval/llm_extract/`에 분리 저장하며 규칙/정답 슬롯 결과 경로는 유지합니다. 원문 후보 제한은 `ignored`와 함께 기록되며 [전략 비교 기록](parser/README.md)에 실제 모델 진단이 있습니다.
+
+## 현재 수정본의 기존 평가셋 검증
+
+실제 Ollama로 200개 파서 검사와 유형별 22개 파이프라인 비교를 수행했습니다. [검증 보고서](reports/revised_validation.md)에 Git 업로드 상태, 전체 결과, 라벨 정의 문제와 최적화 비교의 한계를 정리했습니다. 새 검사 도구는 `check_parser_bank.py`, 집계 도구는 `summarize_bank_validation.py`입니다. 원본 정답·라벨은 유지했고, 실행 실패를 빈 정답의 정답 처리로 세지 않도록 평가기를 수정했습니다. 현재 C5는 무조건 미지원 유형이 아닙니다.
+
+
+설정 표의 'LLM 없음'은 키워드 공원 처리 단계에 해당합니다. `--parser llm`이면 키워드 설정에도 공통 파싱 호출이 들어가며 총비용에 포함됩니다. 실행 실패는 정답이 빈 집합이어도 0점이고, A/B 양쪽 실패를 표현 일관성 성공으로 세지 않습니다.

@@ -118,6 +118,9 @@ def test_no_hospital_condition_skips_hospital_steps(seoul):
 
 
 @pytest.mark.parametrize("text, park, walk, hosp, large", [
+    ("관악구 공원까지는 800m, 병원까지는 3km인 아파트", 800.0, None, 3000.0, False),
+    ("관악구 병원까지는 도보 500m, 공원까지도 1km인 아파트", 1000.0, None, 500.0, False),
+    ("관악구 공원까지는 도보 700m, 대형병원까지는 3km인 아파트", 700.0, 700.0, 3000.0, True),
     ("관악구 10억 이하 아파트 중 병원까지 도보 500m 이내인 곳", 500.0, None, 500.0, False),
     ("관악구 10억 이하, 병원까지 도보 500m, 공원은 1km 이내인 아파트", 1000.0, None, 500.0, False),
     ("관악구 10억 이하 아파트 중 공원은 1km 이내이고 대형병원은 5km 이내", 1000.0, None, 5000.0, True),

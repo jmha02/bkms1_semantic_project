@@ -33,12 +33,16 @@ def _describe(pq) -> list[str]:
     if pq.park_max_walk_m is not None:
         cross = ", 횡단보도 없이" if pq.avoid_crossings else ""
         lines.append(f"공원: 도보 {pq.park_max_walk_m:g}m 이내{cross} (서울시 보행망 기준)")
-    else:
+    elif pq.park_required:
         lines.append(f"공원: 직선 {pq.park_max_dist_m:g}m 이내")
     if pq.hospital_max_dist_m is not None:
         kind = "대형병원" if pq.require_large_hospital else "병원"
         lines.append(f"{kind}: 직선 {pq.hospital_max_dist_m:g}m 이내")
-    lines.append(f"공원 조건(LLM 판단): {pq.semantic_condition}")
+    if pq.park_required:
+        lines.append(f"공원 조건(LLM 판단): {pq.semantic_condition}")
+    for key, value in pq.defaults_applied.items():
+        lines.append(f"기본 정책 적용: {key} = {value:g}m")
+    lines.extend(pq.parse_warnings)
     return lines
 
 
@@ -51,6 +55,9 @@ def _parks_by_apartment(parks: pd.DataFrame) -> dict[str, str]:
 
 def main():
     ap = argparse.ArgumentParser(description="자연어 질의로 아파트 추천 받기 (Optimized 파이프라인)")
+    ap.add_argument("--parser", choices=["rule", "llm"], default="rule")
+    ap.add_argument("--parser-strategy", choices=["grounded", "extract"], default="grounded")
+    ap.add_argument("--parser-model", default="qwen3.5:9b", help="질의 해석 모델")
     ap.add_argument("--query", required=True, help="자연어 아파트 추천 질의")
     ap.add_argument("--data-dir", default=str(ROOT / "data" / "seoul"),
                     help="apartments/parks/hospitals CSV와 walking/ 폴더가 있는 디렉터리 (기본: data/seoul)")
@@ -70,13 +77,20 @@ def main():
     if not (data_dir / "apartments.csv").is_file():
         ap.error(f"데이터를 찾을 수 없습니다: {data_dir}/apartments.csv")
 
-    pq = QueryParser.parse_rule(args.query)
-    print("=== 질의 해석 ===")
-    print("\n".join(f"- {line}" for line in _describe(pq)))
-
     tracker = CostTracker()
     client = LLMClient(tracker=tracker, cache_path=None if args.no_cache else args.cache,
                        use_cache=not args.no_cache)
+    from semop.query_plan import QueryParseError
+    parse_start = time.perf_counter()
+    try:
+        pq = (QueryParser.parse_rule(args.query) if args.parser == "rule" else
+              QueryParser().parse(args.query, client=client, model=args.parser_model or args.model, strategy=args.parser_strategy))
+    except QueryParseError as exc:
+        ap.error(str(exc))
+    parse_wall = time.perf_counter() - parse_start
+    print("=== 질의 해석 ===")
+    print("\n".join(f"- {line}" for line in _describe(pq)))
+
     pipe = build_optimized(pq, client, model=args.model, cascade_model=cascade,
                            max_workers=args.workers, top_k=args.top_k, with_summary=True,
                            tracker=tracker, walking_data_dir=str(data_dir))
@@ -93,32 +107,36 @@ def main():
             print(f"(보행망 확인: {stats})")
         return
 
-    parks = _parks_by_apartment(res["sem_filter_matched_parks"])
+    parks = _parks_by_apartment(res["sem_filter_matched_parks"]) if pq.park_required else {}
     dist_label = "공원 도보거리(m)" if pq.park_max_walk_m is not None else "공원 직선거리(m)"
     table = pd.DataFrame({
         "순위": range(1, len(rank) + 1),
         "아파트": rank["apt_name"].to_numpy(),
         "구": rank["district"].to_numpy(),
         "가격(억)": (rank["price_manwon"] / 10_000).round(2).to_numpy(),
-        "적합 공원 수": rank["suitable_parks"].to_numpy(),
-        "수변 공원 수": rank["water_parks"].to_numpy(),
-        dist_label: rank["min_park_dist_m"].round(0).astype(int).to_numpy(),
+        "적합 공원 수": rank.get("suitable_parks", pd.Series(0, index=rank.index)).to_numpy(),
+        "수변 공원 수": rank.get("water_parks", pd.Series(0, index=rank.index)).to_numpy(),
+        dist_label: rank.get("min_park_dist_m", pd.Series(0, index=rank.index)).round(0).astype(int).to_numpy(),
     })
     if "min_hosp_dist_m" in rank.columns:
         table["병원 거리(m)"] = rank["min_hosp_dist_m"].round(0).astype(int).to_numpy()
     table["점수"] = rank["score"].to_numpy()
+    if not pq.park_required:
+        table = table.drop(columns=["적합 공원 수", "수변 공원 수", dist_label])
     print(table.to_string(index=False))
 
-    print("\n=== 아파트별 적합 공원 ===")
-    for r in rank.itertuples():
-        print(f"- {r.apt_name}: {parks.get(r.apt_id, '')}")
+    if pq.park_required:
+        print("\n=== 아파트별 적합 공원 ===")
+        for r in rank.itertuples():
+            print(f"- {r.apt_name}: {parks.get(r.apt_id, '')}")
 
     if res.output is not None and "answer" in res.output.columns:
         print("\n=== 추천 요약 ===")
         print(res.output.iloc[0]["answer"])
 
-    rep = res.report()
-    print(f"\n(LLM 호출 {int(rep['llm_calls'].sum())}회, 캐시 {int(rep['cache_hits'].sum())}회, {wall:.1f}초)")
+    totals = tracker.summary()[0] if tracker.records else {}
+    print(f"\n(LLM 호출 {totals.get('llm_calls', 0)}회, 캐시 {totals.get('cache_hits', 0)}회, "
+          f"파싱 {parse_wall:.1f}초 + 실행 {wall:.1f}초)")
 
 
 if __name__ == "__main__":
