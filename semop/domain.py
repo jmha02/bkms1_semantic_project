@@ -70,6 +70,40 @@ _PARK_AFTER_RE = re.compile(r"공원" + _PLACE_PARTICLE + r"\s*(?:의\s*)?(?:거
 _WATER_CLUE = re.compile(r"수변")
 _WALKENV_CLUE = re.compile(r"보행환경|상권")
 _SENIOR_CLUE = re.compile(r"고령|노인")
+_PARK_MENTION_RE = re.compile(r"공원|녹지|산책로|수변")
+_NO_PARK_RE = re.compile(r"공원(?:은|이|도|까지)?\s*(?:필요\s*없|없어도\s*(?:돼|됨|좋)|상관\s*없|제외)")
+
+_HYBRID_QUAL_SYSTEM = (
+    "너는 서울시 아파트 추천 질의에서 사용자가 공원에 대해 요구하는 '정성적 성격'만 분류하는 도우미다. "
+    "자치구·가격·거리·병원 조건은 무시하고, 공원 환경에 대한 정성 요구만 판단해 JSON으로 답하라.\n"
+    "판단 기준:\n"
+    "- water: 강·하천·호수·연못·물가 등 실제 물가(수변)에서의 산책·휴식을 요구하면 true, 언급이 없으면 false.\n"
+    "- walkenv: 공원 주변의 보행환경·걷기 편한 길·주변 상권·가게·생활편의시설을 요구하면 true. "
+    "단, 보행환경·길·상권 언급 없이 공원까지의 이동 거리('도보 800m', '걸어서 1km', '횡단보도 없이')만 있으면 false.\n"
+    "- senior: 고령자·노인·어르신·노약자·연세 드신 분 등이 안전하고 편하게 이용하길 요구하면 true, 언급이 없으면 false.\n"
+    "- '산책과 휴식에 적합한', '쉬기 좋은' 같은 일반적인 기본 표현만 있으면 water/walkenv/senior 모두 false다.\n"
+    "- extra_condition: 위 3가지 외에 추가로 명시된 구체적 공원 정성 요구(예: 그늘, 조용함, 반려견) 원문. 없으면 빈 문자열.\n"
+    "예시:\n"
+    "- '도보 500m 이내 산책과 휴식에 적합한 공원' -> {\"water\": false, \"walkenv\": false, \"senior\": false, \"extra_condition\": \"\"}\n"
+    "- '보행환경이 쾌적하고 주변 편의시설이 가까운 공원까지 걸어서 600m' -> {\"water\": false, \"walkenv\": true, \"senior\": false, \"extra_condition\": \"\"}\n"
+    "- '강가 산책로가 있고 노약자가 안전하게 이용할 수 있는 공원' -> {\"water\": true, \"walkenv\": false, \"senior\": true, \"extra_condition\": \"\"}"
+)
+_HYBRID_QUAL_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "water": {"type": "boolean", "description": "실제 물가(강·하천·호수·연못·수변) 산책/환경 요구 여부"},
+        "walkenv": {"type": "boolean", "description": "보행환경·걷기 편한 길·주변 상권/가게/생활편의 요구 여부 (단순 이동거리 '도보/걸어서 Nm' 제외)"},
+        "senior": {"type": "boolean", "description": "고령자·노인·어르신·노약자 친화 요구 여부"},
+        "extra_condition": {"type": "string", "description": "위 3가지 외의 구체적 공원 정성 요구 원문 (없으면 빈 문자열)"},
+    },
+    "required": ["water", "walkenv", "senior", "extra_condition"],
+    "additionalProperties": False,
+}
+_GENERIC_EXTRA_PHRASES = {
+    "", "없음", "없다", "해당없음", "해당 없음", "none", "null",
+    "산책", "휴식", "쉬기 좋은", "쉬기 좋은 곳", "산책과 휴식", "산책과 휴식에 적합한",
+    "산책하기 좋은", "산책하기 좋은 곳",
+}
 
 DEFAULT_SEMANTIC_CONDITION = (
     "수변 또는 산책로와 휴식공간이 있고 경사가 완만하여 고령자도 쾌적하게 산책하기 적합한 공원이다."
@@ -170,10 +204,66 @@ class QueryParser:
         pq.semantic_condition = build_semantic_condition(pq.semantic_tags)
         return pq
 
+    @classmethod
+    def parse_hybrid(cls, query: str, client: LLMClient, model: str) -> ParsedQuery:
+        """Hybrid parser: deterministic quantitative slots + LLM qualitative park intent.
+
+        Applies the core `semop` design principle to query parsing itself:
+        - Quantitative constraints (district, price, distances, walking/crossings, hospital,
+          park presence) are extracted deterministically with zero numeric hallucination.
+        - Qualitative park requirements (including unseen Korean synonyms/paraphrases) are
+          interpreted by a lightweight structured LLM call ONLY when a park is requested.
+        """
+        if client is None or not model:
+            raise QueryParseError("hybrid 파서에는 client와 model이 필요합니다.")
+
+        pq = cls.parse_rule(query)
+        pq.parser_source = "hybrid"
+        pq.parse_warnings = []
+
+        # Quantitative-only queries (e.g., C5_no_park) skip park filters and LLM calls entirely.
+        has_park_signal = (
+            bool(_PARK_MENTION_RE.search(query))
+            or bool(_PARK_AFTER_RE.search(query))
+            or bool(_PARK_BEFORE_RE.search(query))
+        )
+        if _NO_PARK_RE.search(query) or not has_park_signal:
+            pq.park_required = False
+            pq.park_max_walk_m = None
+            pq.avoid_crossings = False
+            pq.semantic_tags = []
+            pq.semantic_condition = DEFAULT_SEMANTIC_CONDITION
+            return pq
+
+        prompt = f"다음 아파트 추천 질의에서 공원에 대한 정성적 요구사항을 분류하라:\n{query}"
+        with client.tracker.scope("query_parse"):
+            response = client.chat(
+                prompt,
+                model=model,
+                system=_HYBRID_QUAL_SYSTEM,
+                schema=_HYBRID_QUAL_SCHEMA,
+                num_predict=128,
+            )
+        data = response.data
+        if not isinstance(data, dict):
+            raise QueryParseError("정성 조건 분류 응답을 JSON으로 해석하지 못했습니다.")
+
+        tags = [t for t in ("water", "walkenv", "senior") if bool(data.get(t))]
+        pq.semantic_tags = tags
+        base_cond = build_semantic_condition(tags)
+        extra = str(data.get("extra_condition") or "").strip()
+        if extra and extra.lower() not in _GENERIC_EXTRA_PHRASES and extra in query:
+            pq.semantic_condition = f"{base_cond} 추가 요구: {extra}"
+        else:
+            pq.semantic_condition = base_cond
+        return pq
+
     def parse(self, query: str, client: LLMClient | None = None,
               model: str | None = None, *, strategy: str = "grounded") -> ParsedQuery:
         if client is None or not model:
             raise QueryParseError("LLM 파서에는 client와 model이 필요합니다. 규칙 비교는 parse_rule을 사용하세요.")
+        if strategy == "hybrid":
+            return self.parse_hybrid(query, client=client, model=model)
         if strategy not in ("extract", "grounded"):
             raise QueryParseError("알 수 없는 파싱 방식: " + strategy)
         schema = self.SCHEMA

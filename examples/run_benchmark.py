@@ -106,7 +106,7 @@ def summarize_run(name: str, res, relevant_ids: set[str] | None) -> dict:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--parser-strategy", choices=["grounded", "extract"], default="grounded")
+    ap.add_argument("--parser-strategy", choices=["hybrid", "grounded", "extract"], default="hybrid")
     ap.add_argument("--parser-model", default="qwen3.5:9b")
     ap.add_argument("--parser", choices=["rule", "llm"], default="rule")
     ap.add_argument("--query", default="서울시 관악구에서 10억 원 이하의 아파트 중 100m 이내에 공원이 있고, 10km 이내에 대형병원이 있는 환경과 근방에 보행환경이 좋은 상권이 있는 아파트를 추천해줘.")

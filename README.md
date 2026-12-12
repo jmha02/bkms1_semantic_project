@@ -154,13 +154,16 @@ python scripts/run_rag_benchmark.py \
 - `examples/`: `run_benchmark.py`
 - `tests/`: unit & integration tests (`pytest -v`)
 
-### 근거를 보존하는 LLM 질의 파서 (실험 옵션)
+### Hybrid / LLM 질의 파서 (`--parser llm --parser-strategy hybrid`)
 
-`run_query.py`와 `run_benchmark.py`의 기본 파서는 안정적인 `rule` 파서이며, 근거 기반 LLM 파서는 `--parser llm`으로 명시 선택할 수 있습니다. (200개 질의 전체 검증에서 grounded LLM 파서는 동의어 태그를 일부 인식했지만 완곡 표현 거절 등 안정성 트레이드오프로 `100/200`에 그쳐 기본 경로로는 채택하지 않았습니다. 상세 분석은 [수정본 검증 보고서](eval/reports/revised_validation.md) 참고.)
+`run_query.py`와 `run_benchmark.py`의 기본 오프라인 파서는 `rule`이며, 로컬 Ollama가 켜져 있을 때는 **`--parser llm --parser-strategy hybrid`**(기본 LLM 전략)를 권장합니다. `hybrid` 전략은 정량 조건(자치구·가격·거리·도보·횡단보도·공원 유무)을 결정적 규칙으로 정확히 추출하고, 공원이 요청된 경우에만 경량 LLM 호출 1회(`qwen3.5:9b`)로 정성 의도(`water`/`walkenv`/`senior`/`extra_condition`)를 해석합니다.
+
+- 200개 질의 블라인드 검증 결과: **195/200 (97.5%)**, `test` **151/156 (96.8%)**, `R_synonym` **16/20 (80.0%)**, `C5_no_park` **28/28 (100%, LLM 0회)**, 미공개 신규 동의어 15개 **15/15 (100%)** ([Hybrid 파서 검증 보고서](eval/reports/hybrid_parser_validation.md)).
+- 전체 슬롯을 LLM으로 추출하는 기존 실험 전략(`--parser-strategy grounded`, `100/200`)과의 비교 기록은 [수정본 검증 보고서](eval/reports/revised_validation.md)를 참고하세요.
 
 ```bash
-python scripts/run_query.py --parser llm --parser-model qwen3.5:9b \
-  --query "관악구 10억 5천만원 이하, 공원까지는 도보 800미터, 병원까지는 3킬로미터인 아파트"
+python scripts/run_query.py --parser llm --parser-strategy hybrid --parser-model qwen3.5:9b \
+  --query "관악구 10억 이하, 물가를 따라 걸을 수 있는 공원까지 800m, 병원까지는 3km인 아파트"
 ```
 
 `semop/query_plan.py`의 `QueryIntent`는 원문 조건을 보관하고, `ParsedQuery`는 실행에 사용할 조건을 보관합니다. LLM은 원문 근거, 시설별 거리 표현과 방식, 공원 정성 조건을 추출합니다. 코드는 JSON 필드·타입·원문 근거·단위를 검증하고 미터/만원으로 변환합니다. LLM이 누락하거나 잘못 해석한 의미까지 원문 일치 검사로 보장할 수는 없으므로 실제 모델 평가는 별도로 필요합니다.

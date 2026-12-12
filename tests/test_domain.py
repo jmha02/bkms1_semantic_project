@@ -165,6 +165,54 @@ def test_baseline2_and_optimized_send_identical_llm_prompts_and_schemas():
     assert len(opt_filter) > 0 and opt_filter.issubset(b2_filter)
 
 
+def test_parse_hybrid_handles_synonyms_no_park_and_extra_condition():
+    from semop.query_plan import QueryParseError
+
+    class StubHybridClient:
+        def __init__(self, responses):
+            self.tracker = CostTracker()
+            self._responses = iter(responses)
+            self.calls = 0
+
+        def chat(self, prompt, model, system=None, schema=None, **kwargs):
+            self.calls += 1
+            data = next(self._responses)
+            return LLMResponse(str(data), data, 50, 20, 0.01, False)
+
+    # 1) C5 no-park query: skips LLM completely (0 calls)
+    c0 = StubHybridClient([])
+    pq0 = QueryParser().parse(
+        "은평구 6억 이하 아파트 찾아줘. 대형병원까지는 10km 이내면 좋겠어.",
+        client=c0, model="qwen3.5:2b", strategy="hybrid",
+    )
+    assert c0.calls == 0
+    assert pq0.park_required is False
+    assert pq0.district == "은평구"
+    assert pq0.max_price_manwon == 60000
+    assert pq0.hospital_max_dist_m == 10000.0
+    assert pq0.require_large_hospital is True
+
+    # 2) Synonym query: deterministic quant + LLM qualitative tags -> exact canonical condition
+    c1 = StubHybridClient([{"water": True, "walkenv": False, "senior": True, "extra_condition": "그늘이 많은"}])
+    pq1 = QueryParser().parse(
+        "송파구 22억 이하 아파트 찾아줘. 그늘이 많은 물가를 따라 걸을 수 있고 어르신이 다니기 편한 공원까지 걸어서 1km 안쪽이어야 하고 횡단보도는 건너지 않았으면 해. 병원까지는 3km 이내면 좋겠어.",
+        client=c1, model="qwen3.5:2b", strategy="hybrid",
+    )
+    assert c1.calls == 1
+    assert pq1.parser_source == "hybrid"
+    assert pq1.park_required is True
+    assert pq1.park_max_walk_m == 1000.0
+    assert pq1.avoid_crossings is True
+    assert pq1.hospital_max_dist_m == 3000.0
+    assert pq1.semantic_tags == ["water", "senior"]
+    assert "추가 요구: 그늘이 많은" in pq1.semantic_condition
+
+    # 3) Malformed LLM response raises explicit QueryParseError
+    c2 = StubHybridClient([None])
+    with pytest.raises(QueryParseError):
+        QueryParser().parse("관악구 10억 이하 800m 이내 공원", client=c2, model="qwen3.5:2b", strategy="hybrid")
+
+
 def test_pipelines_work_without_hospital_constraint():
     ds = make_sample_dataset()
     tables = {"apartments": ds.apartments, "parks": ds.parks, "hospitals": ds.hospitals}

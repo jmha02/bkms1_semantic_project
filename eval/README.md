@@ -99,20 +99,20 @@ python eval/analyze_eval.py --configs Optimized_Pushdown,Optimized_Cascade,Optim
 2. **양성 공원 수** (226개 중): 기본 조건 120, 수변 77, 보행환경 134, 고령 138이에요. 라벨 범위(`--scope labeled`) 밖의 공원은 평가에 포함되지 않아요.
 3. **RAG 베이스라인은 도보(보행망) 조건을 적용하지 않아요.** `build_baseline_rag`에 walking 처리가 없어요. C4에서 RAG가 지는 건 RAG 자체의 약점이 아니라 구현 범위 차이예요. RAG와 비교할 때는 C4를 빼고 보세요.
 4. **C5(정량 전용)는 파서별 동작을 구분해야 합니다.** `--parser gold`/`--parser llm` 경로는 공원 요구가 없으면 공원 단계를 생략(`_quantitative_only`)합니다. 기본 규칙 경로(`--parser rule`)는 항상 기본 공원 조건을 적용하므로 `no_park_unsupported`로 분리 집계합니다.
-5. **조사 파싱 버그는 수정됐고, 동의어(`R_synonym`)는 규칙 파서 한계로 유지합니다.** `병원까지는 3km`를 10km로 읽던 정규식 누락(`_PLACE_PARTICLE`)을 수정해 B 표현 병원 조건이 정상화됐습니다. 반면 `R_synonym` 20개(전부 test split)는 test 누수를 막기 위해 규칙 사전에 하드코딩하지 않았습니다.
-6. **최적화 전후(R4) 공정 비교 통제.** `SemExtract(..., output_prefix="park_")`를 도입해 `Baseline2_Unoptimized`와 `Optimized`가 LLM에 완전히 동일한 프롬프트·JSON 스키마를 전달하도록 통일했습니다. 또한 `--parser gold`와 `--parser rule`이 공통 `build_semantic_condition`을 사용해 조건 문구 차이에 의한 교란을 제거했습니다.
+5. **조사 파싱 버그 수정 및 Hybrid 파서 도입.** `병원까지는 3km`를 10km로 읽던 정규식 누락(`_PLACE_PARTICLE`)을 수정해 B 표현 병원 조건이 100% 정상화됐습니다. 동의어(`R_synonym`)는 test 누수를 막기 위해 규칙 사전에 하드코딩하지 않고, **정량은 규칙 + 정성 의도만 경량 LLM 1회 호출하는 `--parser llm --parser-strategy hybrid`**로 해결했습니다 (`195/200 = 97.5%`, `R_synonym 16/20 = 80.0%`, `C5_no_park 28/28 = 100%`, 미공개 신규 동의어 `15/15 = 100%`, 상세: [Hybrid 검증 보고서](reports/hybrid_parser_validation.md)).
+6. **최적화 전후(R4) 공정 비교 통제.** `SemExtract(..., output_prefix="park_")`를 도입해 `Baseline2_Unoptimized`와 `Optimized`가 LLM에 완전히 동일한 프롬프트·JSON 스키마를 전달하도록 통일했습니다. 또한 `--parser gold`, `--parser rule`, `--parser llm --parser-strategy hybrid`가 공통 `build_semantic_condition`을 사용해 조건 문구 차이에 의한 교란을 제거했습니다.
 
 
 ### 파서 분리 평가
 
-기본 파서는 `--parser rule`입니다. `--parser gold`는 정답 슬롯을 직접 사용하여 앞단 파서 오류와 분리된 **Semantic Operator 및 최적화 자체 성능(R1~R5 핵심)**을 측정하고, `--parser llm`은 근거 기반 LLM 파서 프로토타입을 비교합니다.
+`--parser`는 `rule`(결정적 베이스라인, 기본), `llm`(기본 전략 `hybrid`, 비교 전략 `grounded`/`extract`), `gold`(정답 슬롯 직접 입력)를 지원합니다.
 결과는 `results/eval/<parser>/` 아래에 저장하므로 서로 다른 파서 실행이 재개 처리에서 섞이지 않습니다.
 `--mock`에는 `--parser rule`(기본) 또는 `--parser gold`를 사용하세요.
 
 ```bash
-python eval/run_eval.py --parser gold --split test   # Semantic Operator·최적화 분리 평가
-python eval/run_eval.py --parser rule --split test   # End-to-End 자연어 평가 (기본)
-python eval/run_eval.py --parser llm --split dev     # 실험용 LLM 파서 비교
+python eval/run_eval.py --parser llm --parser-strategy hybrid --parser-model qwen3.5:9b --split test  # 권장 E2E 평가
+python eval/run_eval.py --parser gold --split test                                                    # Semantic Operator 분리 평가
+python eval/run_eval.py --parser rule --split test                                                    # 규칙 파서 베이스라인 비교
 python eval/run_eval.py --mock --parser gold --limit 2
 ```
 

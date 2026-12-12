@@ -256,7 +256,7 @@ def main():
     ap.add_argument("--sample", type=int, default=None, help="stratified subset of ~N queries")
     ap.add_argument("--limit", type=int, default=None)
     ap.add_argument("--parser", choices=["rule", "llm", "gold"], default="rule")
-    ap.add_argument("--parser-strategy", choices=["grounded", "extract"], default="grounded")
+    ap.add_argument("--parser-strategy", choices=["hybrid", "grounded", "extract"], default="hybrid")
     ap.add_argument("--parser-model", default="qwen3.5:9b")
     ap.add_argument("--small-model", default="qwen3.5:2b")
     ap.add_argument("--large-model", default="qwen3.5:9b")

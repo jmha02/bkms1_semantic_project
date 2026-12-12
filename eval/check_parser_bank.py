@@ -29,7 +29,7 @@ def main():
     ap.add_argument('--queries',type=Path,default=EVAL_DIR/'queries.csv')
     ap.add_argument('--out-dir',type=Path,default=ROOT/'results'/'bank_validation')
     ap.add_argument('--model',default='qwen3.5:9b')
-    ap.add_argument('--strategy',choices=['grounded','extract'],default='grounded')
+    ap.add_argument('--strategy',choices=['hybrid','grounded','extract'],default='hybrid')
     args=ap.parse_args()
     import pandas as pd
     args.out_dir.mkdir(parents=True,exist_ok=True)

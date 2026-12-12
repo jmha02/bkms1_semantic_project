@@ -56,7 +56,7 @@ def _parks_by_apartment(parks: pd.DataFrame) -> dict[str, str]:
 def main():
     ap = argparse.ArgumentParser(description="자연어 질의로 아파트 추천 받기 (Optimized 파이프라인)")
     ap.add_argument("--parser", choices=["rule", "llm"], default="rule")
-    ap.add_argument("--parser-strategy", choices=["grounded", "extract"], default="grounded")
+    ap.add_argument("--parser-strategy", choices=["hybrid", "grounded", "extract"], default="hybrid")
     ap.add_argument("--parser-model", default="qwen3.5:9b", help="질의 해석 모델")
     ap.add_argument("--query", required=True, help="자연어 아파트 추천 질의")
     ap.add_argument("--data-dir", default=str(ROOT / "data" / "seoul"),
