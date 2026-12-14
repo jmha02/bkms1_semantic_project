@@ -53,8 +53,6 @@ def error_type(r) -> str:
         return "pipeline_error"
     if r["exact_match"]:
         return "correct"
-    if r["category"] == "C5_no_park":
-        return "no_park_unsupported"   # the service always adds a park condition
     if not r["parse_ok"]:
         return "parse_error"
     fp, fn = r["park_fp"] > 0, r["park_fn"] > 0
@@ -148,7 +146,6 @@ def main():
     # ---- parser accuracy (config-independent; use one config's rows) -------------------
     one = d[d["config"] == cfgs[0]].copy()
     sm = pd.json_normalize(one["slot_match"]).set_index(one.index).astype(float)
-    sm.loc[one["category"] == "C5_no_park", "park"] = np.nan   # park slot absent in gold
     parser = pd.concat([one[["category", "form"]], sm, one["parse_ok"]], axis=1) \
         .groupby(["category", "form"]).mean(numeric_only=True)
     parser.to_csv(out / "table_parser.csv", encoding="utf-8-sig")

@@ -29,19 +29,41 @@ _SEOUL_GU_RE = re.compile(
 # ---------------------------------------------------------------------------
 # Query Parser / Planner
 # ---------------------------------------------------------------------------
+DEFAULT_SEMANTIC_CONDITION = "수변 또는 산책로와 휴식공간이 있고 경사가 완만하여 고령자도 쾌적하게 산책하기 적합한 공원이다."
+
+
 @dataclass
 class ParsedQuery:
     district: str | None = None
     max_price_manwon: int | None = None      # e.g. 10억 원 -> 100000 (만원)
-    park_max_dist_m: float = 500.0
+    # None = the query has no park condition: no park join, no park LLM calls.
+    park_max_dist_m: float | None = 500.0
     hospital_max_dist_m: float | None = 10_000.0
     require_large_hospital: bool = True
-    semantic_condition: str = "수변 또는 산책로와 휴식공간이 있고 경사가 완만하여 고령자도 쾌적하게 산책하기 적합한 공원이다."
+    # Sentence the LLM judges each nearby park against. None = any park within the
+    # distance counts (the query names a park but not what kind), so no park LLM calls.
+    semantic_condition: str | None = DEFAULT_SEMANTIC_CONDITION
     raw_query: str = ""
     # Pedestrian-network constraints (set when the query mentions 도보/걸어서/횡단보도/보행망 ...).
     # When `park_max_walk_m` is set, park pairs are re-checked on the Seoul walking network.
     park_max_walk_m: float | None = None
     avoid_crossings: bool = False
+    # How the park condition was read from the query:
+    #   "none"    no park in the query            -> park_max_dist_m is None
+    #   "tags"    known words (수변, 보행환경/상권, 고령/노인) -> fixed condition sentence
+    #   "default" 산책/휴식/쉬기 words             -> DEFAULT_SEMANTIC_CONDITION
+    #   "free"    other wording about the park    -> the query's own words as the condition
+    #   "any"     park + distance only            -> semantic_condition is None
+    park_condition_kind: str = "default"
+
+    @property
+    def has_park(self) -> bool:
+        return self.park_max_dist_m is not None
+
+    @property
+    def judges_parks(self) -> bool:
+        """True when the pipelines must judge parks against `semantic_condition`."""
+        return self.park_max_dist_m is not None and self.semantic_condition is not None
 
 
 DEFAULT_PARK_MAX_WALK_M = 1000.0   # used when a walking query gives no distance for the park
@@ -54,6 +76,60 @@ _HOSP_BEFORE_RE = re.compile(_WALK_WORD + _DIST + r"\s*이내(?:(?!공원)[^.,\d
 _HOSP_AFTER_RE = re.compile(r"병원(?:까지|은|는|이|가|과|와|에서)?\s*(?:의\s*)?(?:거리(?:는|가)?\s*)?" + _WALK_WORD + _DIST, re.I)
 _PARK_BEFORE_RE = re.compile(_DIST + r"\s*이내(?:(?!병원)[^.,\d])*?공원", re.I)
 _PARK_AFTER_RE = re.compile(r"공원(?:까지|은|는|이|가|과|와)?\s*(?:의\s*)?(?:거리(?:는|가)?\s*)?" + _WALK_WORD + _DIST, re.I)
+
+
+# Any of these words means the query has a park condition. 고령/노인 alone does not.
+_PARK_MENTION_RE = re.compile(r"공원|산책|수변|녹지")
+# "공원은 상관없어", "공원 조건은 필요 없어" -> no park condition.
+_PARK_NEGATED_RE = re.compile(
+    r"공원(?:\s*조건)?(?:은|는|이|가|도)?\s*(?:상관\s*(?:없|안)|필요\s*(?:없|하지\s*않)|없어도|무관|안\s*중요|중요하지\s*않)")
+# The team's default condition is about walking and resting, so these words keep it.
+_DEFAULT_WORDS_RE = re.compile(r"산책|휴식|쉬기|쉬는|쉴\s*수|쉬어")
+# Clause boundaries before a "…공원" description, and words that are about distance or
+# walking routes (handled by the spatial join / walking filter, not by the park judge).
+_PHRASE_BOUNDARY_RE = re.compile(
+    r"\.(?!\d)|[,!?\n]|찾아\s*줘|추천해\s*줘|이내(?:에|의|인)?|안쪽(?:에|의)?|안에|"
+    r"근처(?:에|의)?|주변(?:에|의)?|인근(?:에|의)?|근방(?:에|의)?|(?<=\s)중(?=\s)|에서(?=\s)|"
+    r"아파트|공원(?:이|은|는|을|를|에|에서|까지)?")
+_PHRASE_DROP_RE = re.compile(
+    r"\d+(?:\.\d+)?\s*(?:km|m)|도보(?:로)?|직선(?:거리)?(?:로)?|걸어서|(?:걸어\s*)?갈\s*수\s*있는|"
+    r"걸어가(?:는|서|면)?|횡단보도(?:를|는|가)?\s*(?:없이|건너지\s*않(?:고|는|아도)?|안\s*건너(?:고|는)?|피해서?)|"
+    r"(?:^|\s)(?:이내|안쪽|안|근처|주변|인근|근방)(?:에|의|인)?(?=\s|$)", re.I)
+# Words that say nothing about the kind of park ("가까운 공원", "공원이 있는 곳").
+_PHRASE_FILLER = {"", "곳", "가까운", "있는", "가까이 있는", "근처에 있는"}
+
+
+def _ends_as_modifier(text: str) -> bool:
+    """Korean adnominal ending (편한, 있는, 좋은, 걸을): the last syllable ends in ㄴ or ㄹ."""
+    ch = text[-1:]
+    return bool(ch) and "가" <= ch <= "힣" and (ord(ch) - 0xAC00) % 28 in (4, 8)
+
+
+def _clean_park_phrase(text: str) -> str:
+    text = _PHRASE_DROP_RE.sub(" ", text)
+    text = re.sub(r"\s+", " ", text).strip(" ,.")
+    text = re.sub(r"^(?:은|는|이|가|을|를|에|의|도)(?:\s+|$)", "", text)
+    return text if _ends_as_modifier(text) else ""
+
+
+def _extract_park_phrase(query: str) -> str | None:
+    """Rule-based guess of the words describing the park, e.g. "놀이터가 있는".
+
+    Two shapes are recognised: "X 공원(이|까지 …)" and "공원은 … X 곳". Only a modifier
+    right before 공원/곳 counts. Returns None when the query only gives a distance.
+    """
+    parts = []
+    # "공원은 1km 이내에 어르신이 다니기 편한 곳이면 돼" (a decimal point is not a sentence end)
+    m = re.search(r"공원(?:은|는)\s*((?:\d\.\d|[^.!?\n])*?)\s*곳", query)
+    if m and "병원" not in m.group(1):
+        parts.append(_clean_park_phrase(m.group(1)))
+    # "... 1000m 이내에 놀이터가 있는 공원이 있고" / "물가를 따라 걸을 수 있는 공원까지 걸어서"
+    for m in re.finditer(r"공원", query):
+        seg = _PHRASE_BOUNDARY_RE.split(query[: m.start()])[-1]
+        if "병원" not in seg:
+            parts.append(_clean_park_phrase(seg))
+    phrase = " ".join(dict.fromkeys(p for p in parts if p not in _PHRASE_FILLER))
+    return phrase or None
 
 
 class QueryParser:
@@ -74,10 +150,11 @@ class QueryParser:
         "properties": {
             "district": {"type": ["string", "null"], "description": "서울 자치구명 (예: 관악구)"},
             "max_price_manwon": {"type": ["integer", "null"], "description": "최대 매매가 (만원)"},
-            "park_max_dist_m": {"type": "number", "description": "공원 최대 거리 (미터)"},
+            "park_max_dist_m": {"type": ["number", "null"], "description": "공원 최대 거리 (미터), 공원 조건이 없으면 null"},
             "hospital_max_dist_m": {"type": ["number", "null"], "description": "병원 최대 거리 (미터)"},
             "require_large_hospital": {"type": "boolean", "description": "대형병원/종합병원 필요 여부"},
-            "semantic_condition": {"type": "string", "description": "공원/보행환경 정성 평가 조건"},
+            "semantic_condition": {"type": ["string", "null"],
+                                   "description": "공원/보행환경 정성 평가 조건, 공원의 성격을 말하지 않았으면 null"},
         },
         "required": [
             "district", "max_price_manwon", "park_max_dist_m",
@@ -142,6 +219,19 @@ class QueryParser:
             pq.park_max_dist_m = pq.park_max_walk_m
             pq.avoid_crossings = wants_no_crossings(park_text)
 
+        QueryParser._set_park_condition(pq, query)
+        return pq
+
+    @staticmethod
+    def _set_park_condition(pq: ParsedQuery, query: str) -> None:
+        """Decide whether and how parks are judged (see `ParsedQuery.park_condition_kind`)."""
+        if not _PARK_MENTION_RE.search(query) or _PARK_NEGATED_RE.search(query):
+            # Like the hospital: no park in the query -> no park join and no park LLM calls.
+            pq.park_max_dist_m = pq.park_max_walk_m = pq.semantic_condition = None
+            pq.avoid_crossings = False
+            pq.park_condition_kind = "none"
+            return
+
         qual_clues = []
         if "수변" in query:
             qual_clues.append("하천·호수·연못 등 실제 물가를 따라 수변 산책이 가능하고(분수·바닥분수·약수터만 있는 곳은 해당 없음)")
@@ -151,6 +241,59 @@ class QueryParser:
             qual_clues.append("고령자가 안전하게 이용하기에")
         if qual_clues:
             pq.semantic_condition = " ".join(qual_clues) + " 산책 및 휴식에 적합한 공원 환경이다."
+            pq.park_condition_kind = "tags"
+            return
+
+        phrase = None if _DEFAULT_WORDS_RE.search(query) else _extract_park_phrase(query)
+        if phrase is None and _DEFAULT_WORDS_RE.search(query) or phrase == "좋은":
+            pq.semantic_condition = DEFAULT_SEMANTIC_CONDITION
+            pq.park_condition_kind = "default"
+        elif phrase:
+            # The user's own words, e.g. "놀이터가 있는 공원이다." (refine_park_condition can
+            # replace this rule-based guess with an LLM-extracted sentence).
+            pq.semantic_condition = f"{phrase} 공원이다."
+            pq.park_condition_kind = "free"
+        else:
+            # Park + distance only: any park within the distance counts.
+            pq.semantic_condition = None
+            pq.park_condition_kind = "any"
+
+    PARK_CONDITION_SYSTEM = (
+        "너는 서울시 아파트 추천 질의에서 '공원'에 대한 정성 조건만 뽑는 도우미다. "
+        "거리, 도보, 횡단보도, 가격, 지역, 병원 조건은 빼고, 사용자가 원하는 공원의 성격이나 시설만 "
+        "'~한 공원이다.' 형태의 한 문장으로 써라. 공원의 성격을 말하지 않았으면 null을 답하라."
+    )
+    PARK_CONDITION_SCHEMA = {
+        "type": "object",
+        "properties": {
+            "park_condition": {"type": ["string", "null"],
+                               "description": "공원 성격 조건 한 문장 (예: 놀이터가 있는 공원이다.), 없으면 null"},
+        },
+        "required": ["park_condition"],
+    }
+
+    @classmethod
+    def refine_park_condition(cls, pq: ParsedQuery, client, model: str | None) -> ParsedQuery:
+        """Replace the rule-based guess for "free"/"any" queries with an LLM-extracted sentence.
+
+        One LLM call per query (cached by LLMClient). Known words ("tags"/"default") and
+        queries without a park are left alone. On any failure the rule-based result stays.
+        """
+        if pq.park_condition_kind not in ("free", "any") or client is None or not model:
+            return pq
+        try:
+            r = client.chat(f"질의: {pq.raw_query}", model=model, system=cls.PARK_CONDITION_SYSTEM,
+                            schema=cls.PARK_CONDITION_SCHEMA, num_predict=128)
+        except Exception:
+            return pq
+        if not isinstance(r.data, dict) or "park_condition" not in r.data:
+            return pq
+        cond = str(r.data.get("park_condition") or "").strip()
+        if cond.lower() in ("", "null", "none"):
+            pq.semantic_condition, pq.park_condition_kind = None, "any"
+        else:
+            pq.semantic_condition = cond if cond.endswith(".") else cond + "."
+            pq.park_condition_kind = "free"
         return pq
 
     def parse(self, query: str, client: LLMClient | None = None,
@@ -167,19 +310,28 @@ class QueryParser:
                 num_predict=256,
             )
             if isinstance(r.data, dict):
-                return ParsedQuery(
+                out = ParsedQuery(
                     district=r.data.get("district") or fallback.district,
                     max_price_manwon=r.data.get("max_price_manwon") or fallback.max_price_manwon,
-                    park_max_dist_m=float(r.data.get("park_max_dist_m") or fallback.park_max_dist_m),
+                    park_max_dist_m=fallback.park_max_dist_m,
                     hospital_max_dist_m=(
                         float(r.data["hospital_max_dist_m"])
                         if r.data.get("hospital_max_dist_m") is not None
                         else fallback.hospital_max_dist_m
                     ),
                     require_large_hospital=bool(r.data.get("require_large_hospital", fallback.require_large_hospital)),
-                    semantic_condition=str(r.data.get("semantic_condition") or fallback.semantic_condition),
+                    semantic_condition=fallback.semantic_condition,
                     raw_query=query,
+                    park_condition_kind=fallback.park_condition_kind,
                 )
+                # Whether the query has a park at all is decided by the rule parser, so the
+                # LLM cannot add a park condition the user never asked for.
+                if fallback.has_park:
+                    out.park_max_dist_m = float(r.data.get("park_max_dist_m") or fallback.park_max_dist_m)
+                    cond = r.data.get("semantic_condition")
+                    if cond:
+                        out.semantic_condition, out.park_condition_kind = str(cond), "free"
+                return out
         except Exception:
             pass
         return fallback
@@ -262,7 +414,12 @@ class SemSuitabilityFilter(SemFilter):
 # ---------------------------------------------------------------------------
 def _add_park_join(p: Pipeline, pq: ParsedQuery, apt_step: str, parks_step: str,
                    walking_data_dir=None) -> str:
-    """Straight-line SpatialJoin, plus a walking-network re-check for walking queries."""
+    """Straight-line SpatialJoin, plus a walking-network re-check for walking queries.
+
+    Returns `apt_step` unchanged when the query has no park condition (like the hospital).
+    """
+    if not pq.has_park:
+        return apt_step
     p.add(
         "join_parks",
         lambda ctx: SpatialJoin(pq.park_max_dist_m, right_prefix="park_").run(ctx[apt_step], ctx[parks_step]),
@@ -323,33 +480,49 @@ def _add_hospital_steps(p: Pipeline, pq: ParsedQuery, apt_step: str) -> str:
     return "agg_hospitals"
 
 
+_APT_KEYS = ["apt_id", "apt_name", "district", "price_manwon", "area_m2"]
+
+
+def _rank_weights(cols) -> dict[str, float]:
+    """Ranking weights for the columns a query produced.
+
+    With park conditions the weights are the team's original ones. Without a park,
+    apartments are ranked by price and, when the query has one, hospital distance.
+    """
+    if "suitable_parks" in cols:
+        w = {"suitable_parks": 0.35, "water_parks": 0.20, "senior_parks": 0.20,
+             "min_park_dist_m": -0.15, "price_manwon": -0.10}
+        return {k: v for k, v in w.items() if k in cols}
+    w = {"price_manwon": -0.10}
+    if "min_hosp_dist_m" in cols:
+        w["min_hosp_dist_m"] = -0.15
+    return w
+
+
 def _add_final_rank_steps(p: Pipeline, park_join_step: str, top_k: int = 10) -> None:
+    """Group per apartment and rank. `park_join_step` may hold no park columns at all
+    (no park condition), then every apartment of that step is a result."""
     def _agg_apts(ctx):
         df = ctx[park_join_step]
-        aggs = {
-            "suitable_parks": ("park_park_id", "nunique"),
-            "min_park_dist_m": ("dist_m", "min"),
-            "water_parks": ("park_has_water", "sum"),
-            "senior_parks": ("park_senior_friendly", "sum"),
-        }
+        aggs = {}
+        if "park_park_id" in df.columns:
+            aggs["suitable_parks"] = ("park_park_id", "nunique")
+            aggs["min_park_dist_m"] = ("dist_m", "min")
+            if "park_has_water" in df.columns:
+                aggs["water_parks"] = ("park_has_water", "sum")
+            if "park_senior_friendly" in df.columns:
+                aggs["senior_parks"] = ("park_senior_friendly", "sum")
         if "min_hosp_dist_m" in df.columns:
             aggs["min_hosp_dist_m"] = ("min_hosp_dist_m", "min")
-        return GroupAgg(
-            by=["apt_id", "apt_name", "district", "price_manwon", "area_m2"],
-            aggs=aggs,
-        ).run(df)
+        if not aggs:
+            return df[_APT_KEYS].drop_duplicates("apt_id").reset_index(drop=True)
+        return GroupAgg(by=_APT_KEYS, aggs=aggs).run(df)
 
     p.add("agg_apartments", _agg_apts, inputs=park_join_step)
     p.add(
         "score_rank",
         lambda ctx: ScoreRank(
-            weights={
-                "suitable_parks": 0.35,
-                "water_parks": 0.20,
-                "senior_parks": 0.20,
-                "min_park_dist_m": -0.15,
-                "price_manwon": -0.10,
-            },
+            weights=_rank_weights(ctx["agg_apartments"].columns),
             k=top_k,
         ).run(ctx["agg_apartments"]),
         inputs="agg_apartments",
@@ -364,36 +537,39 @@ def build_baseline1_keyword(pq: ParsedQuery, top_k: int = 10,
           inputs="apartments")
     apt_ready = _add_hospital_steps(p, pq, "sql_apartments")
     joined = _add_park_join(p, pq, apt_ready, "parks", walking_data_dir)
-    p.add(
-        "kw_extract",
-        lambda ctx: KeywordExtract(
-            columns=["park_name", "park_description", "park_facilities"],
-            bool_rules={
-                "park_has_water": ["하천", "수변", "연못", "호수", "분수", "도림천"],
-                "park_has_walking_trail": ["산책로", "보행로", "둘레길", "데크길", "트랙"],
-                "park_has_rest_area": ["벤치", "정자", "쉼터", "휴게"],
-                "park_senior_friendly": ["무장애", "평지", "완만", "고령자", "유모차"],
-            },
-            enum_rules={
-                "park_slope_level": ("정보없음", [
-                    ("급경사", ["급경사", "가파른", "계단"]),
-                    ("평지", ["평지", "평탄"]),
-                    ("완만", ["완만", "무장애"]),
-                ])
-            },
-        ).run(ctx[joined]),
-        inputs=joined,
-    )
-    p.add(
-        "kw_filter",
-        lambda ctx: KeywordFilter(
-            columns=["park_name", "park_description", "park_facilities"],
-            keywords=["산책로", "수변", "보행로", "쉼터", "데크길"],
-            mode="any",
-        ).run(ctx["kw_extract"]),
-        inputs="kw_extract",
-    )
-    _add_final_rank_steps(p, "kw_filter", top_k=top_k)
+    last = joined
+    if pq.judges_parks:
+        p.add(
+            "kw_extract",
+            lambda ctx: KeywordExtract(
+                columns=["park_name", "park_description", "park_facilities"],
+                bool_rules={
+                    "park_has_water": ["하천", "수변", "연못", "호수", "분수", "도림천"],
+                    "park_has_walking_trail": ["산책로", "보행로", "둘레길", "데크길", "트랙"],
+                    "park_has_rest_area": ["벤치", "정자", "쉼터", "휴게"],
+                    "park_senior_friendly": ["무장애", "평지", "완만", "고령자", "유모차"],
+                },
+                enum_rules={
+                    "park_slope_level": ("정보없음", [
+                        ("급경사", ["급경사", "가파른", "계단"]),
+                        ("평지", ["평지", "평탄"]),
+                        ("완만", ["완만", "무장애"]),
+                    ])
+                },
+            ).run(ctx[joined]),
+            inputs=joined,
+        )
+        p.add(
+            "kw_filter",
+            lambda ctx: KeywordFilter(
+                columns=["park_name", "park_description", "park_facilities"],
+                keywords=["산책로", "수변", "보행로", "쉼터", "데크길"],
+                mode="any",
+            ).run(ctx["kw_extract"]),
+            inputs="kw_extract",
+        )
+        last = "kw_filter"
+    _add_final_rank_steps(p, last, top_k=top_k)
     return p
 
 
@@ -405,27 +581,30 @@ def build_baseline2_unoptimized(pq: ParsedQuery, client: LLMClient, model: str,
     across ALL parks BEFORE SQL/Spatial filter pushdown (dedup=False, batch_size=1, no cascade).
     """
     p = Pipeline("Baseline2_Unoptimized", tracker=tracker)
-    p.add(
-        "sem_extract_all_parks",
-        lambda ctx: SemParkFeatureExtract(
-            client, model=model, dedup=False, batch_size=1, max_workers=max_workers
-        ).run(ctx["parks"]),
-        semantic=True,
-        inputs="parks",
-    )
-    p.add(
-        "sem_filter_all_parks",
-        lambda ctx: SemSuitabilityFilter(
-            client, model=model, condition=pq.semantic_condition,
-            dedup=False, max_workers=max_workers,
-        ).run(ctx["sem_extract_all_parks"]),
-        semantic=True,
-        inputs="sem_extract_all_parks",
-    )
+    parks_src = "parks"
+    if pq.judges_parks:
+        p.add(
+            "sem_extract_all_parks",
+            lambda ctx: SemParkFeatureExtract(
+                client, model=model, dedup=False, batch_size=1, max_workers=max_workers
+            ).run(ctx["parks"]),
+            semantic=True,
+            inputs="parks",
+        )
+        p.add(
+            "sem_filter_all_parks",
+            lambda ctx: SemSuitabilityFilter(
+                client, model=model, condition=pq.semantic_condition,
+                dedup=False, max_workers=max_workers,
+            ).run(ctx["sem_extract_all_parks"]),
+            semantic=True,
+            inputs="sem_extract_all_parks",
+        )
+        parks_src = "sem_filter_all_parks"
     p.add("sql_apartments", lambda ctx: SQLFilter(_apt_where_clause(pq)).run(ctx["apartments"]),
           inputs="apartments")
     apt_ready = _add_hospital_steps(p, pq, "sql_apartments")
-    joined = _add_park_join(p, pq, apt_ready, "sem_filter_all_parks", walking_data_dir)
+    joined = _add_park_join(p, pq, apt_ready, parks_src, walking_data_dir)
     _add_final_rank_steps(p, joined, top_k=top_k)
     return p
 
@@ -458,27 +637,30 @@ def build_optimized(pq: ParsedQuery, client: LLMClient, model: str,
         "경사={park_slope_level}, 고령자친화={park_senior_friendly}"
     )
 
-    p.add(
-        "sem_extract_matched_parks",
-        lambda ctx: SemParkFeatureExtract(
-            client, model=model, template=park_template, fields=park_fields_prefixed,
-            dedup=True, batch_size=batch_size, max_workers=max_workers,
-        ).run(ctx[joined]),
-        semantic=True,
-        inputs=joined,
-    )
-    p.add(
-        "sem_filter_matched_parks",
-        lambda ctx: SemSuitabilityFilter(
-            client, model=model, condition=pq.semantic_condition,
-            template=suitability_template,
-            cascade_model=cascade_model, lo=lo, hi=hi,
-            dedup=True, max_workers=max_workers,
-        ).run(ctx["sem_extract_matched_parks"]),
-        semantic=True,
-        inputs="sem_extract_matched_parks",
-    )
-    _add_final_rank_steps(p, "sem_filter_matched_parks", top_k=top_k)
+    last = joined
+    if pq.judges_parks:
+        p.add(
+            "sem_extract_matched_parks",
+            lambda ctx: SemParkFeatureExtract(
+                client, model=model, template=park_template, fields=park_fields_prefixed,
+                dedup=True, batch_size=batch_size, max_workers=max_workers,
+            ).run(ctx[joined]),
+            semantic=True,
+            inputs=joined,
+        )
+        p.add(
+            "sem_filter_matched_parks",
+            lambda ctx: SemSuitabilityFilter(
+                client, model=model, condition=pq.semantic_condition,
+                template=suitability_template,
+                cascade_model=cascade_model, lo=lo, hi=hi,
+                dedup=True, max_workers=max_workers,
+            ).run(ctx["sem_extract_matched_parks"]),
+            semantic=True,
+            inputs="sem_extract_matched_parks",
+        )
+        last = "sem_filter_matched_parks"
+    _add_final_rank_steps(p, last, top_k=top_k)
 
     if with_summary:
         def _run_summary(ctx):
@@ -488,16 +670,30 @@ def build_optimized(pq: ParsedQuery, client: LLMClient, model: str,
             has_hosp = "min_hosp_dist_m" in rank_df.columns
             hosp_label = "최근접대형병원" if pq.require_large_hospital else "최근접병원"
             hosp_part = f", {hosp_label}={{min_hosp_dist_m}}m" if has_hosp else ""
-            access = "공원/병원 접근성" if has_hosp else "공원 접근성(병원은 언급하지 말 것)"
-            tpl = (
-                "아파트={apt_name} ({district}), 가격={price_eok}억원, "
-                "적합공원={suitable_parks}개 (수변={water_parks}, 고령자친화={senior_parks}), "
-                f"최근접공원={{min_park_dist_m}}m{hosp_part}, 점수={{score}}"
-            )
+            if "water_parks" in rank_df.columns:
+                access = "공원/병원 접근성" if has_hosp else "공원 접근성(병원은 언급하지 말 것)"
+                tpl = (
+                    "아파트={apt_name} ({district}), 가격={price_eok}억원, "
+                    "적합공원={suitable_parks}개 (수변={water_parks}, 고령자친화={senior_parks}), "
+                    f"최근접공원={{min_park_dist_m}}m{hosp_part}, 점수={{score}}"
+                )
+                instruction = f"추천된 상위 아파트들의 가격(억원), {access}, 수변·고령자 친화 공원 특징을 비교해 3문장 이내로 추천 요약을 작성하라."
+            elif "suitable_parks" in rank_df.columns:
+                # Park + distance only: parks were not judged, so no park features to compare.
+                access = "공원/병원 접근성" if has_hosp else "공원 접근성(병원은 언급하지 말 것)"
+                tpl = ("아파트={apt_name} ({district}), 가격={price_eok}억원, 주변공원={suitable_parks}개, "
+                       f"최근접공원={{min_park_dist_m}}m{hosp_part}, 점수={{score}}")
+                instruction = f"추천된 상위 아파트들의 가격(억원), {access}을 비교해 3문장 이내로 추천 요약을 작성하라."
+            else:
+                access = ", 병원 접근성" if has_hosp else ""
+                tpl = f"아파트={{apt_name}} ({{district}}), 가격={{price_eok}}억원{hosp_part}, 점수={{score}}"
+                instruction = (f"추천된 상위 아파트들의 가격(억원){access}을 비교해 3문장 이내로 추천 요약을 작성하라. "
+                               "질의에 공원 조건이 없으므로 공원은 언급하지 말 것"
+                               + ("." if has_hosp else ", 병원도 언급하지 말 것."))
             return SemAgg(
                 client,
                 model=summary_model or cascade_model or model,
-                instruction=f"추천된 상위 아파트들의 가격(억원), {access}, 수변·고령자 친화 공원 특징을 비교해 3문장 이내로 추천 요약을 작성하라.",
+                instruction=instruction,
                 template=tpl,
             ).run(rank_df)
 
@@ -529,6 +725,15 @@ def build_baseline_rag(pq: ParsedQuery, client: LLMClient, model: str,
         if "park_senior_friendly" not in out.columns:
             out["park_senior_friendly"] = 0
         return out
+
+    if not pq.judges_parks:
+        # No park condition, or a park with a distance only: nothing to retrieve or judge,
+        # so every RAG variant reduces to the same relational pipeline.
+        p.add("sql_apartments", lambda ctx: SQLFilter(_apt_where_clause(pq)).run(ctx["apartments"]),
+              inputs="apartments")
+        apt_ready = _add_hospital_steps(p, pq, "sql_apartments")
+        _add_final_rank_steps(p, _add_park_join(p, pq, apt_ready, "parks"), top_k=top_k)
+        return p
 
     if not pushdown:
         p.add(

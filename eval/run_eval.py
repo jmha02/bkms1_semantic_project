@@ -69,17 +69,28 @@ def build(cfg: str, pq: ParsedQuery, client, a, tracker: CostTracker, data_dir: 
                            walking_data_dir=data_dir, **common)
 
 
+# Parsed-tag markers for conditions that are not one of the canonical tags.
+FREE_TAG, ANY_TAG = "<free>", "<any>"
+
+
 def parsed_slots(pq: ParsedQuery) -> dict:
     cond = pq.semantic_condition
-    tags = [] if cond == DEFAULT_CONDITION else \
-        [t for t, k in (("water", "수변"), ("walkenv", "보행환경"), ("senior", "고령자")) if k in cond]
+    if not pq.has_park or cond == DEFAULT_CONDITION:
+        tags = []
+    elif cond is None:
+        tags = [ANY_TAG]        # park + distance only: parks are not judged
+    else:
+        tags = [t for t, k in (("water", "수변"), ("walkenv", "보행환경"), ("senior", "고령자")) if k in cond]
+        tags = tags or [FREE_TAG]   # the query's own words, no canonical tag
     walk = pq.park_max_walk_m is not None
+    park = None
+    if pq.has_park:
+        park = {"mode": "walk" if walk else "straight",
+                "dist_m": float(pq.park_max_walk_m if walk else pq.park_max_dist_m),
+                "avoid_crossings": bool(pq.avoid_crossings)}
     return {
         "district": pq.district, "max_price_manwon": pq.max_price_manwon,
-        # The service always applies a park condition, so "no park" is never parsed.
-        "park": {"mode": "walk" if walk else "straight",
-                 "dist_m": float(pq.park_max_walk_m if walk else pq.park_max_dist_m),
-                 "avoid_crossings": bool(pq.avoid_crossings)},
+        "park": park,
         "tags": sorted(tags),
         "hospital": None if pq.hospital_max_dist_m is None else
         {"dist_m": float(pq.hospital_max_dist_m), "large": bool(pq.require_large_hospital)},
@@ -87,8 +98,14 @@ def parsed_slots(pq: ParsedQuery) -> dict:
 
 
 def slot_match(pred: dict, gold: dict) -> dict:
+    """True/False per slot. The tag slot is None (not scored) when the parser passed the
+    query's own words to the park judge for a query with gold tags: whether such a sentence
+    means "water"/"senior"/... is judged by the park-level metrics, not here."""
     g = {**gold, "tags": sorted(gold["tags"])}
-    return {k: pred[k] == g[k] for k in ("district", "max_price_manwon", "park", "tags", "hospital")}
+    out = {k: pred[k] == g[k] for k in ("district", "max_price_manwon", "park", "tags", "hospital")}
+    if pred["tags"] == [FREE_TAG] and g["tags"]:
+        out["tags"] = None
+    return out
 
 
 def set_prf(pred: set, gold: set) -> dict:
@@ -117,14 +134,17 @@ def run_one(cfg, q, gold, tables, client, a) -> dict:
         client = LLMClient(cache_path=os.path.join(tmp.name, "cache.sqlite"), use_cache=True)
     client.tracker = tracker
     gold_slots = json.loads(q["slots"])
-    pq = QueryParser.parse_rule(q["query"]) if a.parser == "rule" else \
-        QueryParser().parse(q["query"], client=client, model=a.small_model)
+    if a.parser == "llm":
+        pq = QueryParser().parse(q["query"], client=client, model=a.small_model)
+    else:
+        pq = QueryParser.parse_rule(q["query"])
+        if a.parser == "hybrid":   # same as scripts/run_query.py: LLM only for unknown park wording
+            pq = QueryParser.refine_park_condition(pq, client, a.large_model)
     pslots = parsed_slots(pq)
     sm = slot_match(pslots, gold_slots)
     rec = {"config": cfg, "qid": q["qid"], "group": q["group"], "form": q["form"],
            "category": q["category"], "split": q["split"], "parsed_slots": pslots,
-           "slot_match": sm, "parse_ok": all(sm.values()) if gold_slots["park"] else
-           all(v for k, v in sm.items() if k != "park")}
+           "slot_match": sm, "parse_ok": all(v for v in sm.values() if v is not None)}
 
     t0 = time.perf_counter()
     pipe = None
@@ -211,7 +231,9 @@ def main():
     ap.add_argument("--categories", default=None)
     ap.add_argument("--sample", type=int, default=None, help="stratified subset of ~N queries")
     ap.add_argument("--limit", type=int, default=None)
-    ap.add_argument("--parser", choices=["rule", "llm"], default="rule")
+    ap.add_argument("--parser", choices=["rule", "hybrid", "llm"], default="rule",
+                    help="rule: regex parser only; hybrid: + LLM park-condition sentence for wording "
+                         "the rules do not know (as scripts/run_query.py); llm: full LLM parse")
     ap.add_argument("--small-model", default="qwen3.5:2b")
     ap.add_argument("--large-model", default="qwen3.5:9b")
     ap.add_argument("--embed-model", default="bge-m3")
