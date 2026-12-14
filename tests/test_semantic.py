@@ -194,3 +194,36 @@ def test_rag_filter_retrieves_top_k_and_calls_llm_once():
     assert op.stats == {"rows": 3, "retrieved": 2, "matched": 1}
     assert list(out["rag_pass"]) == [True, False, False]
     assert int(out["rag_retrieved"].sum()) == 2
+
+
+def test_sem_extract_output_prefix_preserves_llm_schema():
+    seen = []
+
+    def handler(prompt, model, schema, logprobs):
+        seen.append((prompt, schema))
+        if "items" in schema["properties"]:
+            return LLMResponse('{"items":[{"idx":0,"has_water":true}]}',
+                               {"items": [{"idx": 0, "has_water": True}]}, 10, 5, 0.01, False)
+        return LLMResponse('{"has_water": true}', {"has_water": True}, 10, 5, 0.01, False)
+
+    client = StubClient(handler)
+    fields = [Field("has_water", "boolean", "수변 여부")]
+    df = pd.DataFrame([{"park_name": "도림천", "park_desc": "하천변 산책로"}])
+
+    op = SemExtract(client, "m", "{park_name}: {park_desc}", fields, output_prefix="park_")
+    out = op.run(df)
+    assert "park_has_water" in out.columns and "has_water" not in out.columns
+    assert list(out["park_has_water"]) == [True]
+    assert list(seen[0][1]["properties"].keys()) == ["has_water"]
+    assert "park_has_water" not in seen[0][0]
+
+    # Empty DataFrame also creates prefixed columns
+    empty = op.run(df.iloc[0:0])
+    assert "park_has_water" in empty.columns and len(empty) == 0
+
+    # Batch mode also preserves unprefixed schema and prefixes output columns
+    op_batch = SemExtract(client, "m", "{park_name}: {park_desc}", fields, batch_size=2, output_prefix="park_")
+    out_b = op_batch.run(df)
+    assert list(out_b["park_has_water"]) == [True]
+    item_props = seen[1][1]["properties"]["items"]["items"]["properties"]
+    assert "has_water" in item_props and "park_has_water" not in item_props

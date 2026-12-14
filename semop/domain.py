@@ -11,7 +11,7 @@ Implements the architecture from the project proposal:
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from .llm import TRACKER, CostTracker, LLMClient
 from .ops_relational import GroupAgg, KeywordExtract, KeywordFilter, ScoreRank, SpatialJoin, SQLFilter
@@ -19,6 +19,8 @@ from .ops_semantic import Field, RAGFilter, SemAgg, SemExtract, SemFilter
 from .pipeline import Pipeline
 from .sample_data import SEOUL_DISTRICTS
 from .walking_filter import WalkingParkFilter
+from .query_plan import (QueryIntent, QueryParseError, UnsupportedQueryError, SCHEMA, SYSTEM,
+                         compile_intent, validate_intent)
 from .walking_query import looks_like_walking_query, wants_no_crossings
 
 _SEOUL_GU_RE = re.compile(
@@ -44,6 +46,11 @@ class ParsedQuery:
     # distance counts (the query names a park but not what kind), so no park LLM calls.
     semantic_condition: str | None = DEFAULT_SEMANTIC_CONDITION
     raw_query: str = ""
+    parser_source: str = "manual"
+    intent: QueryIntent | None = None
+    semantic_tags: list[str] = field(default_factory=list)
+    defaults_applied: dict[str, float] = field(default_factory=dict)
+    parse_warnings: list[str] = field(default_factory=list)
     # Pedestrian-network constraints (set when the query mentions 도보/걸어서/횡단보도/보행망 ...).
     # When `park_max_walk_m` is set, park pairs are re-checked on the Seoul walking network.
     park_max_walk_m: float | None = None
@@ -61,6 +68,11 @@ class ParsedQuery:
         return self.park_max_dist_m is not None
 
     @property
+    def park_required(self) -> bool:
+        """Same as `has_park` (name used by the LLM parser / eval code)."""
+        return self.has_park
+
+    @property
     def judges_parks(self) -> bool:
         """True when the pipelines must judge parks against `semantic_condition`."""
         return self.park_max_dist_m is not None and self.semantic_condition is not None
@@ -73,16 +85,75 @@ _WALK_WORD = r"(?:(?:도보|걸어서|직선(?:거리)?)\s*(?:로\s*)?)?"
 # "10km 이내에 대형병원" / "도보 500m 이내 병원"
 _HOSP_BEFORE_RE = re.compile(_WALK_WORD + _DIST + r"\s*이내(?:(?!공원)[^.,\d])*?병원", re.I)
 # "병원까지 (도보로) 500m", "대형병원은 1km 이내"
-_HOSP_AFTER_RE = re.compile(r"병원(?:까지|은|는|이|가|과|와|에서)?\s*(?:의\s*)?(?:거리(?:는|가)?\s*)?" + _WALK_WORD + _DIST, re.I)
+_PLACE_PARTICLE = r"(?:까지(?:는|도)?|에서는|에서|은|는|이|가|과|와)?"
+_HOSP_AFTER_RE = re.compile(r"병원" + _PLACE_PARTICLE + r"\s*(?:의\s*)?(?:거리(?:는|가)?\s*)?" + _WALK_WORD + _DIST, re.I)
 _PARK_BEFORE_RE = re.compile(_DIST + r"\s*이내(?:(?!병원)[^.,\d])*?공원", re.I)
-_PARK_AFTER_RE = re.compile(r"공원(?:까지|은|는|이|가|과|와)?\s*(?:의\s*)?(?:거리(?:는|가)?\s*)?" + _WALK_WORD + _DIST, re.I)
+_PARK_AFTER_RE = re.compile(r"공원" + _PLACE_PARTICLE + r"\s*(?:의\s*)?(?:거리(?:는|가)?\s*)?" + _WALK_WORD + _DIST, re.I)
+
+# Canonical qualitative clues for the deterministic rule parser.
+# Intentionally kept to canonical domain terms (not expanded with test-set R_synonym phrases)
+# so robustness evaluation on unseen paraphrases stays uncontaminated.
+_WATER_CLUE = re.compile(r"수변")
+_WALKENV_CLUE = re.compile(r"보행환경|상권")
+_SENIOR_CLUE = re.compile(r"고령|노인")
+
+_HYBRID_QUAL_SYSTEM = (
+    "너는 서울시 아파트 추천 질의에서 사용자가 공원에 대해 요구하는 '정성적 성격'만 분류하는 도우미다. "
+    "자치구·가격·거리·병원 조건은 무시하고, 공원 환경에 대한 정성 요구만 판단해 JSON으로 답하라.\n"
+    "판단 기준:\n"
+    "- water: 강·하천·호수·연못·물가 등 실제 물가(수변)에서의 산책·휴식을 요구하면 true, 언급이 없으면 false.\n"
+    "- walkenv: 공원 주변의 보행환경·걷기 편한 길·주변 상권·가게·생활편의시설을 요구하면 true. "
+    "단, 보행환경·길·상권 언급 없이 공원까지의 이동 거리('도보 800m', '걸어서 1km', '횡단보도 없이')만 있으면 false.\n"
+    "- senior: 고령자·노인·어르신·노약자·연세 드신 분 등이 안전하고 편하게 이용하길 요구하면 true, 언급이 없으면 false.\n"
+    "- '산책과 휴식에 적합한', '쉬기 좋은' 같은 일반적인 기본 표현만 있으면 water/walkenv/senior 모두 false다.\n"
+    "- extra_condition: 위 3가지 외에 추가로 명시된 구체적 공원 정성 요구(예: 그늘, 조용함, 반려견) 원문. 없으면 빈 문자열.\n"
+    "예시:\n"
+    "- '도보 500m 이내 산책과 휴식에 적합한 공원' -> {\"water\": false, \"walkenv\": false, \"senior\": false, \"extra_condition\": \"\"}\n"
+    "- '보행환경이 쾌적하고 주변 편의시설이 가까운 공원까지 걸어서 600m' -> {\"water\": false, \"walkenv\": true, \"senior\": false, \"extra_condition\": \"\"}\n"
+    "- '강가 산책로가 있고 노약자가 안전하게 이용할 수 있는 공원' -> {\"water\": true, \"walkenv\": false, \"senior\": true, \"extra_condition\": \"\"}"
+)
+_HYBRID_QUAL_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "water": {"type": "boolean", "description": "실제 물가(강·하천·호수·연못·수변) 산책/환경 요구 여부"},
+        "walkenv": {"type": "boolean", "description": "보행환경·걷기 편한 길·주변 상권/가게/생활편의 요구 여부 (단순 이동거리 '도보/걸어서 Nm' 제외)"},
+        "senior": {"type": "boolean", "description": "고령자·노인·어르신·노약자 친화 요구 여부"},
+        "extra_condition": {"type": "string", "description": "위 3가지 외의 구체적 공원 정성 요구 원문 (없으면 빈 문자열)"},
+    },
+    "required": ["water", "walkenv", "senior", "extra_condition"],
+    "additionalProperties": False,
+}
+_GENERIC_EXTRA_PHRASES = {
+    "", "없음", "없다", "해당없음", "해당 없음", "none", "null",
+    "산책", "휴식", "쉬기 좋은", "쉬기 좋은 곳", "산책과 휴식", "산책과 휴식에 적합한",
+    "산책하기 좋은", "산책하기 좋은 곳",
+}
+
+_TAG_CLAUSES = (
+    ("water", "하천·호수·연못 등 실제 물가를 따라 수변 산책이 가능하고(분수·바닥분수·약수터만 있는 곳은 해당 없음)"),
+    ("walkenv", "보행환경과 생활 편의성이 좋으며"),
+    ("senior", "고령자가 안전하게 이용하기에"),
+)
+
+
+def build_semantic_condition(tags: list[str] | tuple[str, ...]) -> str:
+    """Build the canonical Korean semantic filter condition for a set of qualitative tags.
+
+    Shared by `QueryParser.parse_rule` and `eval/run_eval.py:from_gold_slots` so that
+    oracle-slot vs rule-parser comparisons use identical prompt phrasing.
+    """
+    tag_set = set(tags)
+    clauses = [clause for tag, clause in _TAG_CLAUSES if tag in tag_set]
+    if not clauses:
+        return DEFAULT_SEMANTIC_CONDITION
+    return " ".join(clauses) + " 산책 및 휴식에 적합한 공원 환경이다."
 
 
 # Any of these words means the query has a park condition. 고령/노인 alone does not.
 _PARK_MENTION_RE = re.compile(r"공원|산책|수변|녹지")
 # "공원은 상관없어", "공원 조건은 필요 없어" -> no park condition.
 _PARK_NEGATED_RE = re.compile(
-    r"공원(?:\s*조건)?(?:은|는|이|가|도)?\s*(?:상관\s*(?:없|안)|필요\s*(?:없|하지\s*않)|없어도|무관|안\s*중요|중요하지\s*않)")
+    r"공원(?:\s*조건)?(?:은|는|이|가|도|까지)?\s*(?:상관\s*(?:없|안)|필요\s*(?:없|하지\s*않)|없어도|무관|제외|안\s*중요|중요하지\s*않)")
 # The team's default condition is about walking and resting, so these words keep it.
 _DEFAULT_WORDS_RE = re.compile(r"산책|휴식|쉬기|쉬는|쉴\s*수|쉬어")
 # Clause boundaries before a "…공원" description, and words that are about distance or
@@ -137,34 +208,17 @@ class QueryParser:
     Parses a Korean natural-language apartment query into quantitative SQL/spatial
     constraints and a qualitative semantic condition.
 
-    Uses `client` + `model` when provided (with JSON schema), falling back to
-    deterministic regex parsing (`parse_rule`) if `client` is None or parsing fails.
+    `parse` requires an LLM and validates evidence before compilation.
+    `parse_rule` explicitly selects the legacy deterministic comparison parser.
     """
 
-    SYSTEM = (
-        "너는 서울시 아파트 추천 질의를 정량 조건과 정성 조건으로 분해하는 Query Planner다. "
-        "금액은 만원 단위 정수로 변환하라(예: 10억 원 -> 100000). 거리는 미터(m) 단위 숫자로 변환하라."
-    )
-    SCHEMA = {
-        "type": "object",
-        "properties": {
-            "district": {"type": ["string", "null"], "description": "서울 자치구명 (예: 관악구)"},
-            "max_price_manwon": {"type": ["integer", "null"], "description": "최대 매매가 (만원)"},
-            "park_max_dist_m": {"type": ["number", "null"], "description": "공원 최대 거리 (미터), 공원 조건이 없으면 null"},
-            "hospital_max_dist_m": {"type": ["number", "null"], "description": "병원 최대 거리 (미터)"},
-            "require_large_hospital": {"type": "boolean", "description": "대형병원/종합병원 필요 여부"},
-            "semantic_condition": {"type": ["string", "null"],
-                                   "description": "공원/보행환경 정성 평가 조건, 공원의 성격을 말하지 않았으면 null"},
-        },
-        "required": [
-            "district", "max_price_manwon", "park_max_dist_m",
-            "hospital_max_dist_m", "require_large_hospital", "semantic_condition",
-        ],
-    }
+    SYSTEM = SYSTEM
+    SCHEMA = SCHEMA
 
     @staticmethod
     def parse_rule(query: str) -> ParsedQuery:
-        pq = ParsedQuery(raw_query=query)
+        pq = ParsedQuery(raw_query=query, parser_source="rule",
+                         parse_warnings=["규칙 파서: 제한된 표현만 지원하며 조건 누락 가능"])
 
         m_gu = _SEOUL_GU_RE.search(query)
         if m_gu:
@@ -229,18 +283,15 @@ class QueryParser:
             # Like the hospital: no park in the query -> no park join and no park LLM calls.
             pq.park_max_dist_m = pq.park_max_walk_m = pq.semantic_condition = None
             pq.avoid_crossings = False
+            pq.semantic_tags = []
             pq.park_condition_kind = "none"
             return
 
-        qual_clues = []
-        if "수변" in query:
-            qual_clues.append("하천·호수·연못 등 실제 물가를 따라 수변 산책이 가능하고(분수·바닥분수·약수터만 있는 곳은 해당 없음)")
-        if "보행환경" in query or "상권" in query:
-            qual_clues.append("보행환경과 생활 편의성이 좋으며")
-        if "고령" in query or "노인" in query:
-            qual_clues.append("고령자가 안전하게 이용하기에")
-        if qual_clues:
-            pq.semantic_condition = " ".join(qual_clues) + " 산책 및 휴식에 적합한 공원 환경이다."
+        pq.semantic_tags = [tag for tag, pattern in
+                            (("water", _WATER_CLUE), ("walkenv", _WALKENV_CLUE), ("senior", _SENIOR_CLUE))
+                            if pattern.search(query)]
+        if pq.semantic_tags:
+            pq.semantic_condition = build_semantic_condition(pq.semantic_tags)
             pq.park_condition_kind = "tags"
             return
 
@@ -296,45 +347,101 @@ class QueryParser:
             pq.park_condition_kind = "free"
         return pq
 
-    def parse(self, query: str, client: LLMClient | None = None,
-              model: str | None = None) -> ParsedQuery:
-        fallback = self.parse_rule(query)
-        if client is None or not model or looks_like_walking_query(query):
-            return fallback
-        try:
-            r = client.chat(
-                f"다음 아파트 추천 질의를 구조화하라:\n{query}",
+    @classmethod
+    def parse_hybrid(cls, query: str, client: LLMClient, model: str) -> ParsedQuery:
+        """Hybrid parser: deterministic quantitative slots + LLM qualitative park intent.
+
+        Applies the core `semop` design principle to query parsing itself:
+        - Quantitative constraints (district, price, distances, walking/crossings, hospital,
+          park presence) are extracted deterministically with zero numeric hallucination.
+        - Qualitative park requirements (including unseen Korean synonyms/paraphrases) are
+          interpreted by a lightweight structured LLM call ONLY when a park is requested.
+        """
+        if client is None or not model:
+            raise QueryParseError("hybrid 파서에는 client와 model이 필요합니다.")
+
+        pq = cls.parse_rule(query)
+        pq.parser_source = "hybrid"
+        pq.parse_warnings = []
+
+        # No park in the query (decided by parse_rule): no park steps and no LLM call.
+        if not pq.has_park:
+            return pq
+
+        prompt = f"다음 아파트 추천 질의에서 공원에 대한 정성적 요구사항을 분류하라:\n{query}"
+        with client.tracker.scope("query_parse"):
+            response = client.chat(
+                prompt,
                 model=model,
-                system=self.SYSTEM,
-                schema=self.SCHEMA,
-                num_predict=256,
+                system=_HYBRID_QUAL_SYSTEM,
+                schema=_HYBRID_QUAL_SCHEMA,
+                num_predict=128,
             )
-            if isinstance(r.data, dict):
-                out = ParsedQuery(
-                    district=r.data.get("district") or fallback.district,
-                    max_price_manwon=r.data.get("max_price_manwon") or fallback.max_price_manwon,
-                    park_max_dist_m=fallback.park_max_dist_m,
-                    hospital_max_dist_m=(
-                        float(r.data["hospital_max_dist_m"])
-                        if r.data.get("hospital_max_dist_m") is not None
-                        else fallback.hospital_max_dist_m
-                    ),
-                    require_large_hospital=bool(r.data.get("require_large_hospital", fallback.require_large_hospital)),
-                    semantic_condition=fallback.semantic_condition,
-                    raw_query=query,
-                    park_condition_kind=fallback.park_condition_kind,
-                )
-                # Whether the query has a park at all is decided by the rule parser, so the
-                # LLM cannot add a park condition the user never asked for.
-                if fallback.has_park:
-                    out.park_max_dist_m = float(r.data.get("park_max_dist_m") or fallback.park_max_dist_m)
-                    cond = r.data.get("semantic_condition")
-                    if cond:
-                        out.semantic_condition, out.park_condition_kind = str(cond), "free"
-                return out
-        except Exception:
-            pass
-        return fallback
+        data = response.data
+        if not isinstance(data, dict):
+            raise QueryParseError("정성 조건 분류 응답을 JSON으로 해석하지 못했습니다.")
+
+        tags = [t for t in ("water", "walkenv", "senior") if bool(data.get(t))]
+        pq.semantic_tags = tags
+        extra = str(data.get("extra_condition") or "").strip()
+        if extra.lower() in _GENERIC_EXTRA_PHRASES or extra not in query:
+            extra = ""
+        if tags or pq.park_condition_kind in ("tags", "default"):
+            pq.semantic_condition = build_semantic_condition(tags)
+            if extra:
+                pq.semantic_condition += f" 추가 요구: {extra}"
+            pq.park_condition_kind = "tags" if tags else "default"
+        elif pq.park_condition_kind == "any" and extra:
+            pq.semantic_condition = f"다음 요구를 만족하는 공원이다: {extra}"
+            pq.park_condition_kind = "free"
+        # Otherwise the rule result stays: "free" keeps the user's own words as the
+        # condition, "any" (park + distance only) keeps every park in range.
+        return pq
+
+    def parse(self, query: str, client: LLMClient | None = None,
+              model: str | None = None, *, strategy: str = "grounded") -> ParsedQuery:
+        if client is None or not model:
+            raise QueryParseError("LLM 파서에는 client와 model이 필요합니다. 규칙 비교는 parse_rule을 사용하세요.")
+        if strategy == "hybrid":
+            return self.parse_hybrid(query, client=client, model=model)
+        if strategy not in ("extract", "grounded"):
+            raise QueryParseError("알 수 없는 파싱 방식: " + strategy)
+        schema = self.SCHEMA
+        system = self.SYSTEM
+        if strategy == "grounded":
+            from .query_grounding import grounded_schema, GROUNDING_INSTRUCTION
+            schema = grounded_schema(query)
+            system += GROUNDING_INSTRUCTION
+        errors = []
+        previous = None
+        for attempt in range(2):
+            prompt = f"다음 아파트 질의를 구조화하라:\n{query}"
+            if errors:
+                prompt += "\n이전 추출 JSON: " + str(previous)
+                prompt += "\n수정할 오류: " + errors[-1] + "\n원문에 근거하여 전체 JSON을 다시 출력하라."
+            try:
+                with client.tracker.scope("query_parse"):
+                    response = client.chat(prompt, model=model, system=system,
+                                           schema=schema, num_predict=1536)
+                previous = response.text
+                data = response.data
+                ignored = []
+                if strategy == "grounded" and isinstance(data, dict):
+                    data = dict(data)
+                    ignored = data.pop("ignored", None)
+                    if not isinstance(ignored, list) or any(not isinstance(t, str) or not t.strip() or t not in query for t in ignored):
+                        raise QueryParseError("무관 조건의 원문 근거 오류")
+                intent = validate_intent(data, query, SEOUL_DISTRICTS)
+                intent.ignored = ignored
+                result = compile_intent(intent, query)
+                result.parser_source = strategy
+                result.parse_warnings = errors
+                return result
+            except UnsupportedQueryError:
+                raise
+            except (ValueError, TypeError, KeyError) as exc:
+                errors.append(str(exc))
+        raise QueryParseError("질의 해석 실패: " + errors[-1])
 
 
 # ---------------------------------------------------------------------------
@@ -372,7 +479,8 @@ class SemParkFeatureExtract(SemExtract):
     def __init__(self, client: LLMClient, model: str,
                  template: str = DEFAULT_PARK_TEMPLATE,
                  fields: list[Field] | None = None,
-                 dedup: bool = True, batch_size: int = 1, max_workers: int = 4):
+                 dedup: bool = True, batch_size: int = 1, max_workers: int = 4,
+                 output_prefix: str = ""):
         super().__init__(
             client=client,
             model=model,
@@ -382,6 +490,7 @@ class SemParkFeatureExtract(SemExtract):
             batch_size=batch_size,
             max_workers=max_workers,
             instruction="다음 도시공원 소개와 시설 설명을 읽고, 부정 표현(불가/폐쇄/없음/부적합 등)을 정확히 구분하여 아래 속성을 추출하라.",
+            output_prefix=output_prefix,
         )
 
 
@@ -628,9 +737,6 @@ def build_optimized(pq: ParsedQuery, client: LLMClient, model: str,
     joined = _add_park_join(p, pq, apt_ready, "parks", walking_data_dir)
 
     park_template = "공원명: {park_name}\n설명: {park_description}\n주요시설: {park_facilities}"
-    park_fields_prefixed = [
-        Field(f"park_{f.name}", f.type, f.description, f.enum) for f in PARK_FIELDS
-    ]
     suitability_template = (
         "공원명: {park_name}\n설명: {park_description}\n주요시설: {park_facilities}\n"
         "추출속성: 수변={park_has_water}, 산책로={park_has_walking_trail}, 쉼터={park_has_rest_area}, "
@@ -642,8 +748,9 @@ def build_optimized(pq: ParsedQuery, client: LLMClient, model: str,
         p.add(
             "sem_extract_matched_parks",
             lambda ctx: SemParkFeatureExtract(
-                client, model=model, template=park_template, fields=park_fields_prefixed,
+                client, model=model, template=park_template, fields=PARK_FIELDS,
                 dedup=True, batch_size=batch_size, max_workers=max_workers,
+                output_prefix="park_",
             ).run(ctx[joined]),
             semantic=True,
             inputs=joined,

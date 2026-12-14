@@ -53,6 +53,8 @@ python scripts/run_query.py \
   - `free`: 그 밖의 표현(`놀이터가 있는`, `물가를 따라 걸을 수 있는`)은 질의의 말을 그대로 판정 문장으로 씁니다(예: "놀이터가 있는 공원이다."). 규칙으로 뽑은 문장은 `run_query.py`에서 LLM이 다듬습니다.
   - `any`: 공원과 거리만 있으면(`500m 이내에 공원이 있는`) LLM 판정 없이 거리 안의 공원을 모두 통과시킵니다.
 - `수변`이 있으면 "하천·호수·연못 등 실제 물가"를 요구하며, 분수·바닥분수·약수터만 있는 공원은 수변으로 보지 않습니다.
+- 복합 조사도 처리합니다(`병원까지는 3km`, `공원까지도 800m`, `병원에서는 2km`).
+- 규칙 파서의 정성 조건은 표준 도메인 키워드(`수변`, `보행환경`/`상권`, `고령`/`노인`)를 기준으로 `build_semantic_condition`에서 생성합니다. 평가셋 `R_synonym` 20개(전부 test split)의 동의어 문구는 데이터 누수를 막기 위해 규칙 사전에 하드코딩하지 않으며, 규칙 파서의 자연어 이해 한계로 분리 분석합니다.
 
 ### 모델 캐스케이드 기준
 
@@ -158,3 +160,31 @@ python scripts/run_rag_benchmark.py \
 - `scripts/`: `run_query.py`, `prepare_data.py`, `create_label_template.py`, `run_experiments.py`, `run_rag_benchmark.py`, `setup_server.sh`
 - `examples/`: `run_benchmark.py`
 - `tests/`: unit & integration tests (`pytest -v`)
+
+### Hybrid / LLM 질의 파서 (`--parser llm --parser-strategy hybrid`)
+
+`run_query.py`와 `run_benchmark.py`의 기본 오프라인 파서는 `rule`이며, 로컬 Ollama가 켜져 있을 때는 **`--parser llm --parser-strategy hybrid`**(기본 LLM 전략)를 권장합니다. `hybrid` 전략은 정량 조건(자치구·가격·거리·도보·횡단보도·공원 유무)을 결정적 규칙으로 정확히 추출하고, 공원이 요청된 경우에만 경량 LLM 호출 1회(`qwen3.5:9b`)로 정성 의도(`water`/`walkenv`/`senior`/`extra_condition`)를 해석합니다.
+
+- 200개 질의 블라인드 검증 결과: **195/200 (97.5%)**, `test` **151/156 (96.8%)**, `R_synonym` **16/20 (80.0%)**, `C5_no_park` **28/28 (100%, LLM 0회)**, 미공개 신규 동의어 15개 **15/15 (100%)** ([Hybrid 파서 검증 보고서](eval/reports/hybrid_parser_validation.md)).
+- 전체 슬롯을 LLM으로 추출하는 기존 실험 전략(`--parser-strategy grounded`, `100/200`)과의 비교 기록은 [수정본 검증 보고서](eval/reports/revised_validation.md)를 참고하세요.
+
+```bash
+python scripts/run_query.py --parser llm --parser-strategy hybrid --parser-model qwen3.5:9b \
+  --query "관악구 10억 이하, 물가를 따라 걸을 수 있는 공원까지 800m, 병원까지는 3km인 아파트"
+```
+
+`semop/query_plan.py`의 `QueryIntent`는 원문 조건을 보관하고, `ParsedQuery`는 실행에 사용할 조건을 보관합니다. LLM은 원문 근거, 시설별 거리 표현과 방식, 공원 정성 조건을 추출합니다. 코드는 JSON 필드·타입·원문 근거·단위를 검증하고 미터/만원으로 변환합니다. LLM이 누락하거나 잘못 해석한 의미까지 원문 일치 검사로 보장할 수는 없으므로 실제 모델 평가는 별도로 필요합니다.
+
+- 조건이 없는 시설은 `null`이며 조인하지 않습니다. 공원 없는 질의는 Semantic Operator도 실행하지 않습니다.
+- 요청한 시설의 거리만 생략됐을 때 공원 직선 500m / 도보 1km / 병원 직선 10km를 적용하고 `defaults_applied`에 기록합니다. 정성 요구가 없으면 고령자·수변 조건을 추가하지 않습니다.
+- 정성 요구는 원문을 유지합니다. 부정 조건은 부정 표현 그대로 전달하고, water/walkenv/senior 분류는 평가용으로만 사용합니다.
+- 지원 범위는 자치구 1개, 가격 상한, 시설별 거리 상한, AND로 연결된 공원 필수·제외 조건입니다. 병원 도보거리, 시설 부재 요구, OR/범위/하한, 선호 조건의 랭킹 반영은 지원하지 않습니다. 모델은 해당 요구를 `unsupported`로 보고하도록 지시받습니다. 지원 범위 밖의 의미를 모델이 빠뜨리는 위험은 남아 있습니다.
+- 검증 실패는 오류 정보를 포함해 한 번 더 추출합니다. 다시 실패하면 `QueryParseError`로 중단하며 규칙 파서나 기본값으로 숨기지 않습니다. 연결 실패도 규칙 파서로 대체하지 않습니다.
+- `parse_rule`은 기존 실험 재현용입니다. 암묵적 조건·동의어·부정 처리 등의 기존 한계가 남아 있으며 경고를 표시합니다. 고정 조건으로 수행하는 `run_experiments.py`와 `run_rag_benchmark.py`는 기존 규칙 경로를 유지합니다.
+
+평가에서는 `--parser llm`(전체 처리), `--parser rule`(규칙 비교), `--parser gold`(정답 슬롯으로 연산자만 평가)를 선택합니다. 정답 슬롯 평가는 자연어 이해 성능을 의미하지 않습니다. 파싱 실패·시간·호출 수·토큰을 기록하며 총비용에는 파싱도 포함합니다. 실제 모델 평가 전 모의 응답 테스트의 통과율을 자연어 파싱 정확도로 해석하지 마세요.
+
+실제 Ollama로 2B/9B 파서를 비교한 진단과 남은 실패 사례는 [파서 진단 기록](eval/parser/README.md)을 참고하세요. 질의 해석 기본 모델은 `qwen3.5:9b`이며 `--parser-model`로 변경합니다. 행별 의미 판정 모델과 독립적으로 설정됩니다. 소규모 실제 모델 검사에서도 무관·부정·도보 범위·OR 해석 오류가 남아 있어 자유로운 자연어 입력의 정확성을 보증하지 않습니다.
+
+
+기본 LLM 파서는 `--parser-strategy grounded`입니다. 질의에 등장하는 수량·자치구·원문 구절을 출력 후보로 제한하여 새 값 생성과 문구 재작성을 줄입니다. `ignored`에는 무관 조건을 따로 저장합니다. 이전 자유 추출 방식은 `--parser-strategy extract`로 비교할 수 있습니다. 입력은 80어절·4000자 이하이며, 원문 후보 제한이 의미 해석의 정확성까지 보장하지는 않습니다. [실제 비교 결과](eval/parser/README.md)에 개선 수치와 남은 오류를 함께 기록했습니다.

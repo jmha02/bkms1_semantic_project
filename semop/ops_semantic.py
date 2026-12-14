@@ -119,12 +119,14 @@ class SemExtract(Operator):
 
     def __init__(self, client: LLMClient, model: str, template: str, fields: list[Field],
                  dedup: bool = True, batch_size: int = 1, max_workers: int = 4,
-                 instruction: str = "다음 텍스트에서 아래 속성들을 추출하라."):
+                 instruction: str = "다음 텍스트에서 아래 속성들을 추출하라.",
+                 output_prefix: str = ""):
         if not fields:
             raise ValueError("SemExtract requires at least one Field")
         self.client, self.model, self.template = client, model, template
         self.fields, self.dedup, self.batch_size = fields, dedup, batch_size
         self.max_workers, self.instruction = max_workers, instruction
+        self.output_prefix = output_prefix
         self.cols = _template_cols(template)
         if not self.cols:
             raise ValueError(f"template references no columns in braces: {template!r}")
@@ -187,7 +189,7 @@ class SemExtract(Operator):
         if len(out) == 0:
             self.n_failed = 0
             for f in self.fields:
-                out[f.name] = pd.Series(dtype=object)
+                out[f"{self.output_prefix}{f.name}"] = pd.Series(dtype=object)
             return out
 
         uniq, mapping = _map_unique(out, self.cols, self.dedup)
@@ -210,7 +212,7 @@ class SemExtract(Operator):
         extracted = pd.DataFrame([{**default, **(r or {})} for r in results],
                                  columns=[f.name for f in self.fields])
         for f in self.fields:
-            out[f.name] = extracted[f.name].to_numpy()[mapping]
+            out[f"{self.output_prefix}{f.name}"] = extracted[f.name].to_numpy()[mapping]
         return out
 
     def describe(self):

@@ -106,6 +106,9 @@ def summarize_run(name: str, res, relevant_ids: set[str] | None) -> dict:
 
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--parser-strategy", choices=["hybrid", "grounded", "extract"], default="hybrid")
+    ap.add_argument("--parser-model", default="qwen3.5:9b")
+    ap.add_argument("--parser", choices=["rule", "llm"], default="rule")
     ap.add_argument("--query", default="서울시 관악구에서 10억 원 이하의 아파트 중 100m 이내에 공원이 있고, 10km 이내에 대형병원이 있는 환경과 근방에 보행환경이 좋은 상권이 있는 아파트를 추천해줘.")
     ap.add_argument("--data-dir", default=None, help="Directory with apartments.csv, parks.csv, hospitals.csv")
     ap.add_argument("--model", default="qwen3.5:2b")
@@ -118,7 +121,10 @@ def main():
                          "and print the recommended apartments")
     args = ap.parse_args()
 
-    pq = QueryParser().parse_rule(args.query)
+    if args.mock and args.parser == "llm":
+        ap.error("--mock 실행은 --parser rule을 명시하세요.")
+    pq = (QueryParser.parse_rule(args.query) if args.parser == "rule" else
+          QueryParser().parse(args.query, client=LLMClient(), model=args.parser_model, strategy=args.parser_strategy))
     default_real = Path(__file__).resolve().parents[1] / "data" / "seoul"
     if pq.park_max_walk_m is not None and not args.data_dir:
         # Walking-network constraints need the real Seoul data (sample data has no walking/ folder).

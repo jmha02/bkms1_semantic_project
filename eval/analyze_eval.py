@@ -49,6 +49,8 @@ def micro_prf(df: pd.DataFrame) -> dict:
 
 
 def error_type(r) -> str:
+    if isinstance(r.get("parser_error"), str) and r["parser_error"]:
+        return "parse_error"
     if isinstance(r["error"], str) and r["error"]:
         return "pipeline_error"
     if r["exact_match"]:
@@ -57,6 +59,12 @@ def error_type(r) -> str:
         return "parse_error"
     fp, fn = r["park_fp"] > 0, r["park_fn"] > 0
     return "park_fp+fn" if fp and fn else "park_fp(오탐)" if fp else "park_fn(누락)" if fn else "other"
+
+
+def successful_pair_agrees(records) -> bool:
+    if len(records) != 2 or any(isinstance(r.get("error"), str) and r["error"] for r in records):
+        return False
+    return set(records[0]["pred_apts"]) == set(records[1]["pred_apts"])
 
 
 def md(df: pd.DataFrame, floatfmt: int = 3) -> str:
@@ -90,6 +98,10 @@ def main():
         raise SystemExit(f"no *.jsonl results in {out}")
     d = pd.concat([pd.read_json(f, lines=True, dtype={"qid": str}) for f in files], ignore_index=True)
     d["error"] = d["error"].where(d["error"].notna(), None)
+    failed = d["error"].map(lambda value: isinstance(value, str) and bool(value))
+    score_columns = [key for key in ["precision", "recall", "f1", "P@1", "P@3", "P@5"] if key in d]
+    d.loc[failed, score_columns] = 0.0
+    d.loc[failed, "exact_match"] = False
     if a.configs:
         d = d[d["config"].isin(a.configs.split(","))]
     cfgs = list(dict.fromkeys(d["config"]))
@@ -155,7 +167,8 @@ def main():
     for c in cfgs:
         g = dc[(dc["config"] == c) & dc["form"].isin(["A", "B"])]
         pairs = g.groupby("group").filter(lambda x: len(x) == 2).groupby("group")
-        same = [tuple(x["pred_apts"].iloc[0]) == tuple(x["pred_apts"].iloc[1]) for _, x in pairs]
+        pair_rows = [x.to_dict("records") for _, x in pairs]
+        same = [successful_pair_agrees(records) for records in pair_rows]
         cons.append({"config": c, "groups": len(same), "same_answer_A_vs_B": np.mean(same) if same else np.nan})
     cons = pd.DataFrame(cons).set_index("config")
 
@@ -187,7 +200,7 @@ def main():
         "## 1. Accuracy and cost per config\n", md(overall),
         f"\n## 2. Paired comparison vs `{a.ref}`\n", md(paired) if len(paired) else "_reference not run_",
         "\n## 3. Apartment F1 by query category\n", md(cat),
-        "\n## 4. Query parser slot accuracy (rule parser)\n", md(parser),
+        "\n## 4. Query parser slot accuracy\n", md(parser),
         "\n## 5. Paraphrase consistency (form A vs B, same slots)\n", md(cons),
         "\n## 6. Error taxonomy (count of queries)\n", md(errs, 0),
         "\nSee `error_cases.csv` for each failing query with gold vs parsed slots.",
@@ -202,7 +215,7 @@ def _figures(overall: pd.DataFrame, dc: pd.DataFrame, cat: pd.DataFrame, ref: st
     import matplotlib.pyplot as plt
     from matplotlib.colors import LinearSegmentedColormap
 
-    for fam in ("AppleGothic", "Malgun Gothic", "NanumGothic", "Noto Sans CJK KR"):
+    for fam in ("AppleGothic", "Malgun Gothic", "NanumGothic", "Noto Sans CJK KR", "Noto Sans CJK JP"):
         if any(fam in f.name for f in matplotlib.font_manager.fontManager.ttflist):
             plt.rcParams["font.family"] = fam
             break

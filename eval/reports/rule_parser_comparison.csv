@@ -1,0 +1,7 @@
+parser,split,n,exact
+HEAD_rule,all,200,114
+HEAD_rule,dev,44,28
+HEAD_rule,test,156,86
+patched_rule,all,200,172
+patched_rule,dev,44,38
+patched_rule,test,156,134

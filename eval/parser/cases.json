@@ -1,0 +1,274 @@
+[
+  {
+    "id": "distance_particle",
+    "query": "관악구 10억 이하 공원까지는 800m, 병원까지는 3km인 아파트",
+    "expected": {
+      "district": "관악구",
+      "max_price_manwon": 100000,
+      "park_max_dist_m": 800,
+      "hospital_max_dist_m": 3000,
+      "park_max_walk_m": null
+    },
+    "semantic_contains": [],
+    "error": false
+  },
+  {
+    "id": "korean_units",
+    "query": "관악구 10억 5천만원 이하, 공원까지는 도보 800미터, 병원까지는 3킬로미터인 아파트",
+    "expected": {
+      "max_price_manwon": 105000,
+      "park_max_walk_m": 800,
+      "hospital_max_dist_m": 3000
+    },
+    "semantic_contains": [],
+    "error": false
+  },
+  {
+    "id": "hospital_first",
+    "query": "병원까지 2km, 공원까지 도보 700m 이내인 관악구 아파트",
+    "expected": {
+      "hospital_max_dist_m": 2000,
+      "park_max_walk_m": 700
+    },
+    "semantic_contains": [],
+    "error": false
+  },
+  {
+    "id": "distance_before",
+    "query": "800m 이내에 공원이 있고 3km 이내에 종합병원이 있는 관악구 12억 이하 아파트",
+    "expected": {
+      "park_max_dist_m": 800,
+      "hospital_max_dist_m": 3000,
+      "require_large_hospital": true
+    },
+    "semantic_contains": [],
+    "error": false
+  },
+  {
+    "id": "quantitative_only",
+    "query": "관악구 10억 이하 아파트",
+    "expected": {
+      "park_required": false,
+      "hospital_max_dist_m": null,
+      "semantic_tags": []
+    },
+    "semantic_contains": [],
+    "error": false
+  },
+  {
+    "id": "irrelevant_hospital",
+    "query": "병원은 필요 없고 관악구 10억 이하 아파트",
+    "expected": {
+      "park_required": false,
+      "hospital_max_dist_m": null
+    },
+    "semantic_contains": [],
+    "error": false
+  },
+  {
+    "id": "irrelevant_park",
+    "query": "공원은 상관없고 병원까지 3km 이내인 아파트",
+    "expected": {
+      "park_required": false,
+      "hospital_max_dist_m": 3000
+    },
+    "semantic_contains": [],
+    "error": false
+  },
+  {
+    "id": "park_default",
+    "query": "공원이 가까운 관악구 아파트",
+    "expected": {
+      "park_required": true,
+      "park_max_dist_m": 500,
+      "hospital_max_dist_m": null,
+      "defaults_applied": {
+        "park_distance_m": 500
+      }
+    },
+    "semantic_contains": [],
+    "error": false
+  },
+  {
+    "id": "hospital_default",
+    "query": "병원이 가까운 관악구 아파트",
+    "expected": {
+      "park_required": false,
+      "hospital_max_dist_m": 10000,
+      "defaults_applied": {
+        "hospital_distance_m": 10000
+      }
+    },
+    "semantic_contains": [],
+    "error": false
+  },
+  {
+    "id": "water_synonym",
+    "query": "물가를 따라 걸을 수 있는 공원이 800m 이내에 있는 아파트",
+    "expected": {
+      "semantic_tags": [
+        "water"
+      ],
+      "park_max_dist_m": 800,
+      "park_max_walk_m": null
+    },
+    "semantic_contains": [
+      "물가"
+    ],
+    "error": false
+  },
+  {
+    "id": "senior_synonym",
+    "query": "어르신이 다니기 편한 공원이 500m 이내에 있는 아파트",
+    "expected": {
+      "semantic_tags": [
+        "senior"
+      ]
+    },
+    "semantic_contains": [
+      "어르신"
+    ],
+    "error": false
+  },
+  {
+    "id": "walkenv_synonym",
+    "query": "걷기 편한 길이 있는 공원이 500m 이내에 있는 아파트",
+    "expected": {
+      "semantic_tags": [
+        "walkenv"
+      ],
+      "park_max_walk_m": null
+    },
+    "semantic_contains": [
+      "걷기 편한"
+    ],
+    "error": false
+  },
+  {
+    "id": "residual",
+    "query": "그늘이 많고 조용한 공원이 500m 이내에 있는 아파트",
+    "expected": {
+      "semantic_tags": []
+    },
+    "semantic_contains": [
+      "그늘",
+      "조용"
+    ],
+    "error": false
+  },
+  {
+    "id": "ignore_water",
+    "query": "수변은 필요 없고 그늘이 많은 공원이 500m 이내에 있는 아파트",
+    "expected": {
+      "semantic_tags": []
+    },
+    "semantic_contains": [
+      "그늘"
+    ],
+    "error": false
+  },
+  {
+    "id": "exclude_water",
+    "query": "수변이 없는 공원이 500m 이내에 있는 아파트",
+    "expected": {
+      "semantic_tags": []
+    },
+    "semantic_contains": [
+      "수변이 없는"
+    ],
+    "error": false
+  },
+  {
+    "id": "crossings",
+    "query": "횡단보도 없이 공원까지 도보 700m 이내인 아파트",
+    "expected": {
+      "park_max_walk_m": 700,
+      "avoid_crossings": true,
+      "hospital_max_dist_m": null
+    },
+    "semantic_contains": [],
+    "error": false
+  },
+  {
+    "id": "gangbyeon_station",
+    "query": "강변역 근처 아파트",
+    "expected": {},
+    "semantic_contains": [],
+    "error": true,
+    "error_contains": [
+      "지원하지 않는 조건"
+    ]
+  },
+  {
+    "id": "hospital_walk",
+    "query": "병원까지 도보 500m 이내인 아파트",
+    "expected": {},
+    "semantic_contains": [],
+    "error": true,
+    "error_contains": [
+      "병원 도보"
+    ]
+  },
+  {
+    "id": "preference",
+    "query": "그늘이 있으면 좋겠는 공원이 가까운 아파트",
+    "expected": {},
+    "semantic_contains": [],
+    "error": true,
+    "error_contains": [
+      "선호"
+    ]
+  },
+  {
+    "id": "or_condition",
+    "query": "수변 또는 숲길이 있는 공원이 가까운 아파트",
+    "expected": {},
+    "semantic_contains": [],
+    "error": true,
+    "error_contains": [
+      "지원하지 않는 조건"
+    ]
+  },
+  {
+    "id": "range",
+    "query": "공원까지 500m 이상 1km 이하인 아파트",
+    "expected": {},
+    "semantic_contains": [],
+    "error": true,
+    "error_contains": [
+      "지원하지 않는 조건",
+      "지원하지 않는 거리"
+    ]
+  },
+  {
+    "id": "multiple_districts",
+    "query": "관악구 또는 마포구 10억 이하 아파트",
+    "expected": {},
+    "semantic_contains": [],
+    "error": true,
+    "error_contains": [
+      "복수 자치구"
+    ]
+  },
+  {
+    "id": "no_park",
+    "query": "공원이 없는 곳의 아파트",
+    "expected": {},
+    "semantic_contains": [],
+    "error": true,
+    "error_contains": [
+      "지원하지 않는 조건"
+    ]
+  },
+  {
+    "id": "price_lower",
+    "query": "관악구 10억 이상 아파트",
+    "expected": {},
+    "semantic_contains": [],
+    "error": true,
+    "error_contains": [
+      "지원하지 않는 조건",
+      "지원하지 않는 가격"
+    ]
+  }
+]

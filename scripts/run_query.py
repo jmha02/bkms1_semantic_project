@@ -38,7 +38,7 @@ def _describe(pq) -> list[str]:
     elif pq.park_max_walk_m is not None:
         cross = ", 횡단보도 없이" if pq.avoid_crossings else ""
         lines.append(f"공원: 도보 {pq.park_max_walk_m:g}m 이내{cross} (서울시 보행망 기준)")
-    else:
+    elif pq.park_required:
         lines.append(f"공원: 직선 {pq.park_max_dist_m:g}m 이내")
     if pq.hospital_max_dist_m is not None:
         kind = "대형병원" if pq.require_large_hospital else "병원"
@@ -49,6 +49,9 @@ def _describe(pq) -> list[str]:
         else:
             source = " (질의 문장 그대로)" if pq.park_condition_kind == "free" else ""
             lines.append(f"공원 조건(LLM 판단){source}: {pq.semantic_condition}")
+    for key, value in pq.defaults_applied.items():
+        lines.append(f"기본 정책 적용: {key} = {value:g}m")
+    lines.extend(pq.parse_warnings)
     return lines
 
 
@@ -61,6 +64,9 @@ def _parks_by_apartment(parks: pd.DataFrame) -> dict[str, str]:
 
 def main():
     ap = argparse.ArgumentParser(description="자연어 질의로 아파트 추천 받기 (Optimized 파이프라인)")
+    ap.add_argument("--parser", choices=["rule", "llm"], default="rule")
+    ap.add_argument("--parser-strategy", choices=["hybrid", "grounded", "extract"], default="hybrid")
+    ap.add_argument("--parser-model", default="qwen3.5:9b", help="질의 해석 모델")
     ap.add_argument("--query", required=True, help="자연어 아파트 추천 질의")
     ap.add_argument("--data-dir", default=str(ROOT / "data" / "seoul"),
                     help="apartments/parks/hospitals CSV와 walking/ 폴더가 있는 디렉터리 (기본: data/seoul)")
@@ -86,12 +92,21 @@ def main():
     tracker = CostTracker()
     client = LLMClient(tracker=tracker, cache_path=None if args.no_cache else args.cache,
                        use_cache=not args.no_cache)
-    pq = QueryParser.parse_rule(args.query)
-    parse_model = (cascade or args.model) if args.parse_model == "auto" else args.parse_model
-    if parse_model.lower() != "none":
-        # Only for queries whose park wording is not one of the known words (1 LLM call, cached).
-        pq = QueryParser.refine_park_condition(pq, client, parse_model)
-    parse_calls = tracker.summary()[0] if tracker.records else {"llm_calls": 0, "cache_hits": 0}
+    from semop.query_plan import QueryParseError
+    parse_start = time.perf_counter()
+    try:
+        if args.parser == "llm":
+            pq = QueryParser().parse(args.query, client=client, model=args.parser_model or args.model,
+                                     strategy=args.parser_strategy)
+        else:
+            pq = QueryParser.parse_rule(args.query)
+            parse_model = (cascade or args.model) if args.parse_model == "auto" else args.parse_model
+            if parse_model.lower() != "none":
+                # Only for queries whose park wording is not one of the known words (1 LLM call, cached).
+                pq = QueryParser.refine_park_condition(pq, client, parse_model)
+    except QueryParseError as exc:
+        ap.error(str(exc))
+    parse_wall = time.perf_counter() - parse_start
     print("=== 질의 해석 ===")
     print("\n".join(f"- {line}" for line in _describe(pq)))
 
@@ -140,10 +155,9 @@ def main():
         print("\n=== 추천 요약 ===")
         print(res.output.iloc[0]["answer"])
 
-    rep = res.report()
-    calls = int(rep["llm_calls"].sum()) + parse_calls["llm_calls"]
-    hits = int(rep["cache_hits"].sum()) + parse_calls["cache_hits"]
-    print(f"\n(LLM 호출 {calls}회, 캐시 {hits}회, {wall:.1f}초)")
+    totals = tracker.summary()[0] if tracker.records else {}
+    print(f"\n(LLM 호출 {totals.get('llm_calls', 0)}회, 캐시 {totals.get('cache_hits', 0)}회, "
+          f"파싱 {parse_wall:.1f}초 + 실행 {wall:.1f}초)")
 
 
 if __name__ == "__main__":

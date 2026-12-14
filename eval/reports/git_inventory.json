@@ -1,0 +1,48 @@
+{
+  "repository": "jmha02/bkms1_semantic_project",
+  "remote_branch": "main",
+  "verified_via": "GitHub connector read-only file fetch",
+  "head": "54ff232fa154d9ed0824b3d3342ea282bf208189",
+  "checks": [
+    {
+      "path": "eval/README.md",
+      "remote_sha": "cd273fc659f7b9f5bc321e9399ade957e7924941",
+      "local_head_sha": "cd273fc659f7b9f5bc321e9399ade957e7924941",
+      "working_sha": "8aac2c7bf021961bbadd5e4f881797c58ab0a8f1"
+    },
+    {
+      "path": "eval/queries.csv",
+      "remote_sha": "4f0bee8a6f0efe70aacfabefdeec6ad2e2db88b8",
+      "local_head_sha": "4f0bee8a6f0efe70aacfabefdeec6ad2e2db88b8",
+      "working_sha": "4f0bee8a6f0efe70aacfabefdeec6ad2e2db88b8"
+    },
+    {
+      "path": "eval/gold.jsonl",
+      "remote_sha": "75d4989f3adcc8367124b063d10778d192dc3c81",
+      "local_head_sha": "75d4989f3adcc8367124b063d10778d192dc3c81",
+      "working_sha": "75d4989f3adcc8367124b063d10778d192dc3c81"
+    },
+    {
+      "path": "data/seoul/park_ground_truth.csv",
+      "remote_sha": "34f66584b190748ebce94f60db457ca3a15e8708",
+      "local_head_sha": "34f66584b190748ebce94f60db457ca3a15e8708",
+      "working_sha": "34f66584b190748ebce94f60db457ca3a15e8708"
+    },
+    {
+      "path": "data/seoul/apartments.csv",
+      "remote_sha": "b682bc26cb0d8c4a190d88ce6a3de6db8c6200be",
+      "local_head_sha": "b682bc26cb0d8c4a190d88ce6a3de6db8c6200be",
+      "working_sha": "b682bc26cb0d8c4a190d88ce6a3de6db8c6200be"
+    },
+    {
+      "path": "semop/domain.py",
+      "remote_sha": "9555ac0eec3dfcb86da20807bea37516da22e956",
+      "local_head_sha": "9555ac0eec3dfcb86da20807bea37516da22e956",
+      "working_sha": "5bc3c6ca8db632b349de5a6770d613a58d808f7e"
+    }
+  ],
+  "working_tree_status": " M README.md\n M eval/README.md\n M eval/analyze_eval.py\n M eval/run_eval.py\n M examples/run_benchmark.py\n M scripts/run_query.py\n M semop/__init__.py\n M semop/domain.py\n M tests/test_domain.py\n M tests/test_walking_pipeline.py\n?? data/processed/\n?? eval/check_parser_bank.py\n?? eval/parser/\n?? eval/reports/\n?? eval/summarize_bank_validation.py\n?? scripts/check_query_parser.py\n?? semop/query_grounding.py\n?? semop/query_plan.py\n?? tests/test_query_plan.py\n",
+  "results_ignored": true,
+  "pushed": false,
+  "committed": false
+}
