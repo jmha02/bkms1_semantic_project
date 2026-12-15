@@ -1,29 +1,4 @@
-"""
-Full Assignment R4/R5 evaluation & visualization suite for BKMS1 Assignment 3.
-
-Runs three experiments and exports CSV tables, a Markdown summary, and slide-ready PNG charts:
-  1. Extraction Accuracy vs Batch Size:
-       KeywordExtract vs SemParkFeatureExtract (batch_size=1, 2, 4)
-  2. Semantic Filter & Model Cascade Sweep:
-       KeywordFilter vs small model vs large model vs cascade (lo, hi) thresholds
-  3. End-to-End Pipeline Optimization & Scale Extrapolation:
-       Baseline1_Keyword vs Baseline2_Unoptimized vs Optimized_Pushdown vs
-       Optimized_Cascade vs Optimized_Cached (+ extrapolated cost for 500 parks)
-
-Usage:
-    # Live Ollama run (uses gemma4:e2b + gemma4:e4b by default)
-    python scripts/run_experiments.py \
-        --small-model gemma4:e2b --large-model gemma4:e4b \
-        --out-dir results/live
-
-    # Run on your own prepared dataset + ground truth
-    python scripts/run_experiments.py \
-        --data-dir data/seoul --ground-truth data/seoul/park_ground_truth.csv \
-        --small-model gemma4:e2b --large-model gemma4:e4b --out-dir results/seoul
-
-    # Offline dry-run (no Ollama needed)
-    python scripts/run_experiments.py --mock --out-dir results/mock
-"""
+"""Compare park extraction, cascade thresholds and recommendation pipelines."""
 from __future__ import annotations
 
 import argparse
@@ -68,8 +43,8 @@ V1_BASIC_FIELDS = [
     Field("senior_friendly", "boolean", "고령자 친화 여부"),
 ]
 DEFAULT_QUERY = (
-    "서울시 관악구에서 10억 원 이하의 아파트 중 100m 이내에 공원이 있고, "
-    "10km 이내에 대형병원이 있는 환경과 근방에 보행환경이 좋은 상권이 있는 아파트를 추천해줘."
+    "관악구 10억 이하 아파트 중 800m 이내에 산책과 휴식에 적합한 공원이 있고, "
+    "10km 이내에 대형병원이 있는 아파트를 추천해줘."
 )
 DEFAULT_CONDITION = (
     "산악·등산 위주의 급경사 공원이 아니며, 수변 환경이나 산책로·광장·휴식공간이 갖춰져 "
@@ -357,7 +332,7 @@ def run_exp2_cascade(parks: pd.DataFrame, gt: pd.DataFrame, condition: str,
 # ---------------------------------------------------------------------------
 def run_exp3_pipelines(tables: dict[str, pd.DataFrame], relevant_ids: set[str] | None,
                        query: str, condition: str, small_model: str, large_model: str,
-                       workers: int, mock: bool, extrapolate_parks: int = 500) -> pd.DataFrame:
+                       workers: int, mock: bool, extrapolate_parks: int = 2000) -> pd.DataFrame:
     pq = QueryParser().parse_rule(query)
     pq.semantic_condition = condition
     n_parks = max(len(tables["parks"]), 1)
@@ -563,8 +538,8 @@ def main():
     ap.add_argument("--small-model", default="qwen3.5:2b")
     ap.add_argument("--large-model", default="qwen3.5:9b")
     ap.add_argument("--batch-sizes", default="1,2,4", help="Comma-separated batch sizes for Exp 1")
-    ap.add_argument("--workers", type=int, default=2)
-    ap.add_argument("--extrapolate-parks", type=int, default=500)
+    ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--extrapolate-parks", type=int, default=2000)
     ap.add_argument("--mock", action="store_true", help="Run offline with mock LLM responses")
     args = ap.parse_args()
 

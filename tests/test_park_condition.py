@@ -1,6 +1,6 @@
 """Park condition: dropped when the query has no park, free-form wording, park + distance only."""
 import pytest
-from test_domain import DeterministicMockClient
+from semop.mock import DeterministicMockClient
 
 from semop import (
     CostTracker,

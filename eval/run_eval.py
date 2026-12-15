@@ -33,10 +33,6 @@ from semop import (CostTracker, LLMClient, ParsedQuery, QueryParser, build_basel
                    build_baseline2_unoptimized, build_baseline_rag, build_optimized,
                    build_semantic_condition)
 
-# Team configs use the pipeline names of semop/domain.py and the settings of
-# scripts/run_rag_benchmark.py: RAG judged by the large model with k=20 (global) / k=5
-# (pushdown); cascade band 0.3-0.7 with summary, cold run on an empty per-query cache
-# followed by a warm re-run (warm_* fields = the team's "Optimized_Cached").
 TEAM_CONFIGS = ["Baseline1_Keyword", "Baseline_RAG_Global", "Baseline_RAG_Pushdown",
                 "Optimized_Pushdown", "Optimized_Cascade"]
 # Extra analysis configs: no-pushdown cost, large model alone, wide cascade band (0.2-0.9),
@@ -160,25 +156,29 @@ def run_one(cfg, q, gold, tables, client, a) -> dict:
     gold_slots = json.loads(q["slots"])
     parse_start = time.perf_counter()
     parse_error = None
+    strategy = getattr(a, "parser_strategy", "grounded") if a.parser == "llm" else None
     try:
-        pq = (from_gold_slots(gold_slots, q["query"]) if a.parser == "gold" else
-              QueryParser.parse_rule(q["query"]) if a.parser == "rule" else
-              # rule parser + one LLM call for unknown park wording (default of scripts/run_query.py)
-              QueryParser.refine_park_condition(QueryParser.parse_rule(q["query"]), client, a.large_model)
-              if a.parser == "refine" else
-              QueryParser().parse(q["query"], client=client, model=getattr(a, "parser_model", a.small_model), strategy=getattr(a, "parser_strategy", "grounded")))
+        if a.parser == "gold":
+            pq = from_gold_slots(gold_slots, q["query"])
+        elif a.parser == "llm":
+            pq = QueryParser().parse(q["query"], client=client, model=getattr(a, "parser_model", a.small_model),
+                                     strategy=strategy)
+        else:
+            pq = QueryParser.parse_rule(q["query"])
+            if a.parser == "refine":
+                pq = QueryParser.refine_park_condition(pq, client, a.large_model)
     except Exception as exc:
         parse_error = f"{type(exc).__name__}: {exc}"
         pq = ParsedQuery(parser_source="failed")
     parse_wall = time.perf_counter() - parse_start
     pslots = parsed_slots(pq)
     # Hybrid explicitly predicts tags. Free text alone is not an exact tag prediction.
-    strict = a.parser == "llm" and getattr(a, "parser_strategy", None) == "hybrid"
+    strict = strategy == "hybrid"
     sm = slot_match(pslots, gold_slots, strict_tags=strict) if parse_error is None else {k: False for k in pslots}
     rec = {"config": cfg, "qid": q["qid"], "group": q["group"], "form": q["form"],
            "category": q["category"], "split": q["split"], "parsed_slots": pslots,
            "parser": a.parser,
-           "parser_strategy": getattr(a, "parser_strategy", "grounded") if a.parser == "llm" else None,
+           "parser_strategy": strategy,
            "intent": asdict(pq.intent) if pq.intent else None,
            "parser_error": parse_error, "parser_wall_s": parse_wall,
            "parser_calls": sum(not r.cached for r in tracker.records),
@@ -316,9 +316,7 @@ def main():
         path = out_dir / f"{cfg}.jsonl"
         done = {r["qid"] for r in read_jsonl(path)} if path.exists() else set()
         if a.mock:
-            import sys
-            sys.path.insert(0, str(ROOT / "tests"))
-            from test_domain import DeterministicMockClient
+            from semop.mock import DeterministicMockClient
             client = DeterministicMockClient(CostTracker(), use_cache=cfg in CACHED_CONFIGS)
             a.embed_model = None   # RAGFilter falls back to TF-IDF retrieval
         else:
