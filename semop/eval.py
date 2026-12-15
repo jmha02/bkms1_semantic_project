@@ -11,7 +11,7 @@ def precision_recall_f1(predicted, truth) -> dict[str, float]:
     Compute precision, recall, and F1.
 
     Supports either:
-      - sets (or collections of hashable IDs), matching `snusemo.eval.precision_recall_f1`, or
+      - two sets of IDs, or
       - boolean sequences / `pd.Series` of equal length (also includes `accuracy`).
     """
     if isinstance(predicted, set) and isinstance(truth, set):

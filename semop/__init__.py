@@ -1,4 +1,4 @@
-"""A small snusemo-style semantic operator system (BKMS1 Assignment 3)."""
+"""Semantic operators for Seoul apartment recommendations."""
 from .query_plan import QueryIntent, QueryParseError, FacilityRequirement, SemanticRequirement
 from .domain import (
     PARK_FIELDS,

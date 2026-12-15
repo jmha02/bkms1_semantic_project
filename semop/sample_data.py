@@ -1,7 +1,4 @@
-"""
-Data loading utilities and a realistic Seoul Gwanak-gu sample dataset with
-ground-truth annotations for end-to-end testing and baseline benchmarking.
-"""
+"""Load Seoul data or build a synthetic dataset for tests."""
 from __future__ import annotations
 
 import os
@@ -52,19 +49,13 @@ def load_tables(data_dir: str, dedupe_parks: bool = True) -> dict[str, pd.DataFr
 
 
 def make_sample_dataset() -> BenchmarkDataset:
-    """
-    Build a realistic mini-dataset modeled after the BKMS1 project proposal:
-    - Apartments across Gwanak-gu (<=10억 and >10억) and other districts (Gangnam, Mapo, Nowon)
-    - Parks across Seoul, including tricky negation/trap descriptions where simple
-      keyword matching (Baseline 1) produces false positives, while LLM reasoning succeeds
-    - Large and small hospitals across Seoul
-    """
+    """Small test fixture with closed trails and parks outside the target district."""
     apartments = pd.DataFrame([
         # Gwanak-gu, <= 10억, near Dorimcheon/Boramae good parks
         {"apt_id": "A01", "apt_name": "신림도림힐스", "district": "관악구", "price_manwon": 82000, "area_m2": 84.9, "lat": 37.4848, "lon": 126.9292},
         {"apt_id": "A02", "apt_name": "보라매파크뷰", "district": "관악구", "price_manwon": 95000, "area_m2": 84.5, "lat": 37.4926, "lon": 126.9218},
         {"apt_id": "A03", "apt_name": "봉천평온단지", "district": "관악구", "price_manwon": 78000, "area_m2": 59.8, "lat": 37.4792, "lon": 126.9522},
-        # Gwanak-gu, <= 10억, ONLY near trap/unsuitable parks (steep stairs / closed trail)
+        # Apartments near steep stairs or closed trails
         {"apt_id": "A04", "apt_name": "관악급경사빌리지", "district": "관악구", "price_manwon": 74000, "area_m2": 84.0, "lat": 37.4685, "lon": 126.9460},
         {"apt_id": "A05", "apt_name": "신림공사인근아파트", "district": "관악구", "price_manwon": 71000, "area_m2": 59.9, "lat": 37.4742, "lon": 126.9150},
         # Gwanak-gu, > 10억 (filtered out by SQLFilter)
@@ -77,7 +68,7 @@ def make_sample_dataset() -> BenchmarkDataset:
     ])
 
     parks_rows = [
-        # --- Gwanak-gu parks ---
+        # Gwanak-gu parks
         {
             "park_id": "P01", "name": "도림천 수변산책공원", "district": "관악구",
             "lat": 37.4846, "lon": 126.9296,
@@ -99,7 +90,7 @@ def make_sample_dataset() -> BenchmarkDataset:
             "facilities": "무장애 산책로, 목재 벤치, 팔각정 쉼터",
             "gt_water": False, "gt_trail": True, "gt_rest": True, "gt_slope": "완만", "gt_senior": True, "gt_suitable": True,
         },
-        # --- Gwanak-gu TRAP parks (keywords present, but NEGATED / unsuitable!) ---
+        # Park descriptions with negated keywords
         {
             "park_id": "P04", "name": "관악산 급경사 전망공원", "district": "관악구",
             "lat": 37.4688, "lon": 126.9463,
@@ -114,7 +105,7 @@ def make_sample_dataset() -> BenchmarkDataset:
             "facilities": "공사 가림막(산책로 폐쇄, 벤치 미설치)",
             "gt_water": False, "gt_trail": False, "gt_rest": False, "gt_slope": "정보없음", "gt_senior": False, "gt_suitable": False,
         },
-        # --- Non-Gwanak parks (to demonstrate Filter Pushdown savings in Baseline 2 vs Optimized!) ---
+        # Parks excluded by district filtering
         {
             "park_id": "P06", "name": "양재천 수변공원", "district": "서초구",
             "lat": 37.4708, "lon": 127.0369,

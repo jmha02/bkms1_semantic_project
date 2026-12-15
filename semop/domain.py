@@ -1,13 +1,4 @@
-"""
-Domain-specific query parser, semantic operators, and comparison pipelines
-for the BKMS1 Assignment 3 Seoul Apartment Recommendation project.
-
-Implements the architecture from the project proposal:
-- QueryParser / ParsedQuery: natural-language query -> quantitative + semantic constraints
-- SemParkFeatureExtract: extracts water/trail/rest/slope/senior-friendliness from park text
-- SemSuitabilityFilter : judges qualitative walkability/suitability (supports model cascade)
-- Baseline 1 (Keyword) vs Baseline 2 (Unoptimized, SemOp-first) vs Optimized (Pushdown + Dedup + Batch + Cascade + Cache)
-"""
+"""Parse housing queries and build apartment recommendation pipelines."""
 from __future__ import annotations
 
 import re
@@ -28,9 +19,7 @@ _SEOUL_GU_RE = re.compile(
 )
 
 
-# ---------------------------------------------------------------------------
 # Query Parser / Planner
-# ---------------------------------------------------------------------------
 DEFAULT_SEMANTIC_CONDITION = "수변 또는 산책로와 휴식공간이 있고 경사가 완만하여 고령자도 쾌적하게 산책하기 적합한 공원이다."
 
 
@@ -154,7 +143,7 @@ _PARK_MENTION_RE = re.compile(r"공원|산책|수변|녹지")
 # "공원은 상관없어", "공원 조건은 필요 없어" -> no park condition.
 _PARK_NEGATED_RE = re.compile(
     r"공원(?:\s*조건)?(?:은|는|이|가|도|까지)?\s*(?:상관\s*(?:없|안)|필요\s*(?:없|하지\s*않)|없어도|무관|제외|안\s*중요|중요하지\s*않)")
-# The team's default condition is about walking and resting, so these words keep it.
+# Walking and rest terms select the default park condition.
 _DEFAULT_WORDS_RE = re.compile(r"산책|휴식|쉬기|쉬는|쉴\s*수|쉬어")
 # Clause boundaries before a "…공원" description, and words that are about distance or
 # walking routes (handled by the spatial join / walking filter, not by the park judge).
@@ -444,9 +433,7 @@ class QueryParser:
         raise QueryParseError("질의 해석 실패: " + errors[-1])
 
 
-# ---------------------------------------------------------------------------
-# Domain Semantic Operators (Proposal Section 3.2)
-# ---------------------------------------------------------------------------
+# Park attributes and suitability
 PARK_FIELDS: list[Field] = [
     Field("has_water", "boolean",
           "하천, 한강, 호수, 연못, 저수지, 실개천, 계곡, 수변 산책로 등 실제 물가(수변 공간)가 있는지 여부. "
@@ -473,7 +460,7 @@ DEFAULT_SUITABILITY_TEMPLATE = (
 
 
 class SemParkFeatureExtract(SemExtract):
-    """Domain preset of `SemExtract` for urban park descriptions (proposal 3.2)."""
+    """Extract five park attributes from descriptions and facility lists."""
     name = "SemParkFeatureExtract"
 
     def __init__(self, client: LLMClient, model: str,
@@ -495,7 +482,7 @@ class SemParkFeatureExtract(SemExtract):
 
 
 class SemSuitabilityFilter(SemFilter):
-    """Domain preset of `SemFilter` for qualitative walking/living suitability (proposal 3.2)."""
+    """Filter parks by the qualitative conditions in the query."""
     name = "SemSuitabilityFilter"
 
     def __init__(self, client: LLMClient, model: str, condition: str,
@@ -518,9 +505,7 @@ class SemSuitabilityFilter(SemFilter):
         )
 
 
-# ---------------------------------------------------------------------------
-# Proposal Comparison Pipelines (Section 4.1)
-# ---------------------------------------------------------------------------
+# Recommendation pipelines
 def _add_park_join(p: Pipeline, pq: ParsedQuery, apt_step: str, parks_step: str,
                    walking_data_dir=None) -> str:
     """Straight-line SpatialJoin, plus a walking-network re-check for walking queries.
@@ -595,8 +580,7 @@ _APT_KEYS = ["apt_id", "apt_name", "district", "price_manwon", "area_m2"]
 def _rank_weights(cols) -> dict[str, float]:
     """Ranking weights for the columns a query produced.
 
-    With park conditions the weights are the team's original ones. Without a park,
-    apartments are ranked by price and, when the query has one, hospital distance.
+    Without parks, use price and the nearest hospital distance if available.
     """
     if "suitable_parks" in cols:
         w = {"suitable_parks": 0.35, "water_parks": 0.20, "senior_parks": 0.20,
@@ -687,7 +671,7 @@ def build_baseline2_unoptimized(pq: ParsedQuery, client: LLMClient, model: str,
                                 tracker: CostTracker = TRACKER, walking_data_dir=None) -> Pipeline:
     """
     Baseline 2 (Unoptimized): runs SemParkFeatureExtract and SemSuitabilityFilter
-    across ALL parks BEFORE SQL/Spatial filter pushdown (dedup=False, batch_size=1, no cascade).
+    across all parks before SQL and spatial filters (dedup=False, batch_size=1, no cascade).
     """
     p = Pipeline("Baseline2_Unoptimized", tracker=tracker)
     parks_src = "parks"
@@ -724,8 +708,8 @@ def build_optimized(pq: ParsedQuery, client: LLMClient, model: str,
                     with_summary: bool = False, summary_model: str | None = None,
                     tracker: CostTracker = TRACKER, walking_data_dir=None) -> Pipeline:
     """
-    Optimized pipeline (Proposal 4.1 + Assignment R4):
-      1) SQLFilter + SpatialJoin pushdown BEFORE any LLM call
+    Apply spatial constraints before judging parks.
+      1) SQLFilter and SpatialJoin narrow the candidate pairs
       2) SemParkFeatureExtract with dedup=True (and optional batch_size > 1)
       3) SemSuitabilityFilter with dedup=True and optional model cascade
       4) GroupAgg + ScoreRank (+ optional SemAgg recommendation summary)
@@ -813,11 +797,11 @@ def build_baseline_rag(pq: ParsedQuery, client: LLMClient, model: str,
                        pushdown: bool = False, top_k: int = 10,
                        tracker: CostTracker = TRACKER) -> Pipeline:
     """
-    RAG Baseline (Assignment Section 2.2):
-      - `pushdown=False` (Global RAG): retrieves `top_k_retrieve` parks across ALL parks
-        via vector similarity, filters them in ONE LLM call, then joins with apartments.
+    Retrieval scope depends on pushdown.
+      - `pushdown=False` (Global RAG): retrieves `top_k_retrieve` parks across all parks
+        via vector similarity, filters them in one LLM call, then joins with apartments.
       - `pushdown=True` (Pushdown RAG): filters/joins apartments first, then retrieves
-        `top_k_retrieve` unique nearby parks and judges them in ONE LLM call.
+        `top_k_retrieve` unique nearby parks and judges them in one LLM call.
 
     Because RAG produces no per-row structured attributes (`has_water`, `senior_friendly`),
     those bonus columns default to 0 during ranking.

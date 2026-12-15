@@ -52,9 +52,7 @@ DEFAULT_CONDITION = (
 )
 
 
-# ---------------------------------------------------------------------------
 # Offline Mock Client (models realistic small vs large accuracy & token cost)
-# ---------------------------------------------------------------------------
 class _ExperimentMockClient:
     def __init__(self, tracker: CostTracker, small_model: str, use_cache: bool = False):
         self.tracker = tracker
@@ -136,9 +134,7 @@ def _make_client(tracker: CostTracker, mock: bool, small_model: str,
     return LLMClient(tracker=tracker, cache_path=cache_path, use_cache=use_cache)
 
 
-# ---------------------------------------------------------------------------
 # Experiment 1: Extraction Accuracy vs Batch Size
-# ---------------------------------------------------------------------------
 def run_exp1_extraction(parks: pd.DataFrame, gt: pd.DataFrame,
                         small_model: str, large_model: str,
                         batch_sizes: list[int], workers: int, mock: bool) -> pd.DataFrame:
@@ -254,9 +250,7 @@ def collect_filter_errors(parks: pd.DataFrame, gt: pd.DataFrame, condition: str,
     return merged[merged["kw_error"] | merged["sem_error"]].reset_index(drop=True)
 
 
-# ---------------------------------------------------------------------------
 # Experiment 2: Filter Accuracy & Model Cascade Sweep
-# ---------------------------------------------------------------------------
 def run_exp2_cascade(parks: pd.DataFrame, gt: pd.DataFrame, condition: str,
                      small_model: str, large_model: str,
                      thresholds: list[tuple[float, float]], workers: int, mock: bool) -> pd.DataFrame:
@@ -327,9 +321,7 @@ def run_exp2_cascade(parks: pd.DataFrame, gt: pd.DataFrame, condition: str,
     return pd.DataFrame(rows)
 
 
-# ---------------------------------------------------------------------------
 # Experiment 3: End-to-End Pipelines + Full-Scale Cost Extrapolation
-# ---------------------------------------------------------------------------
 def run_exp3_pipelines(tables: dict[str, pd.DataFrame], relevant_ids: set[str] | None,
                        query: str, condition: str, small_model: str, large_model: str,
                        workers: int, mock: bool, extrapolate_parks: int = 2000) -> pd.DataFrame:
@@ -399,9 +391,7 @@ def run_exp3_pipelines(tables: dict[str, pd.DataFrame], relevant_ids: set[str] |
     return pd.DataFrame(rows)
 
 
-# ---------------------------------------------------------------------------
-# Slide-Ready Plots
-# ---------------------------------------------------------------------------
+# Experiment plots
 def save_plots(exp1: pd.DataFrame, exp2: pd.DataFrame, exp3: pd.DataFrame, out_dir: str) -> list[str]:
     try:
         import matplotlib

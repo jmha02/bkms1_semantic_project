@@ -1,20 +1,4 @@
-"""
-Run pipeline configurations over the evaluation queries and record per-query results.
-
-For every (config, query) one JSON line is appended to <out-dir>/<config>.jsonl with:
-  - parser slots vs gold slots (QueryParser accuracy)
-  - predicted vs gold apartment set (end-to-end accuracy), top-k list
-  - park-level confusion counts on the gold candidate parks (semantic filter accuracy)
-  - cost: LLM calls, prompt/output tokens, cache hits, failures, wall time, calls per model
-
-Runs are resumable: queries already in the jsonl file are skipped, so the cost recorded
-is always the first (cold) run. Delete the file to re-run a config.
-
-Usage:
-    python eval/run_eval.py --split test                                        # team configs
-    python eval/run_eval.py --configs Baseline2_Unoptimized,Optimized_Large --sample 30   # expensive, subset
-    python eval/run_eval.py --configs all --mock --limit 10                     # offline smoke test
-"""
+"""Write one JSONL file per configuration. Existing query IDs are skipped on resume."""
 from __future__ import annotations
 
 import argparse

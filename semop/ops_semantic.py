@@ -1,29 +1,4 @@
-"""
-Semantic operators. They call the LLM per row (or per batch of rows) and return a new table.
-
-- SemExtract  (newly implemented operator, assignment R2-1)
-    input : table with free-text columns
-    output: same table + new *structured* columns defined by a schema
-            (e.g. park description -> has_water, has_walking_trail, slope_level, ...)
-    Semantics differ from a filter: it never drops rows, it adds attributes (columns).
-
-- SemFilter
-    input : table + natural-language condition
-    output: only the rows that satisfy the condition
-    Supports a model cascade: a small model decides confident rows, and only the
-    uncertain rows are re-judged by a larger model.
-
-- SemAgg
-    input : table + natural-language aggregation instruction
-    output: one-row table with `answer` and `sources` (row indices cited)
-
-Shared optimization switches
-- dedup=True   : rows whose prompt-relevant column values are identical trigger only one
-                 LLM call (removes duplicates created by joins)
-- batch_size>1 : several rows are packed into one prompt (fewer calls / fewer instruction
-                 tokens, at the risk of lower accuracy)
-- max_workers  : number of concurrent requests (same #calls, lower wall-clock time)
-"""
+"""Extract structured attributes, filter rows and summarize results with an LLM."""
 from __future__ import annotations
 
 import math
@@ -90,9 +65,7 @@ def _map_unique(df: pd.DataFrame, cols: list[str], dedup: bool):
     return df[cols].iloc[first_idx].reset_index(drop=True), list(codes)
 
 
-# ===========================================================================
 # SemExtract (new operator)
-# ===========================================================================
 @dataclass
 class Field:
     name: str
@@ -132,7 +105,7 @@ class SemExtract(Operator):
             raise ValueError(f"template references no columns in braces: {template!r}")
         self.n_failed = 0     # number of rows whose answer failed or could not be parsed
 
-    # --- JSON schema ------------------------------------------------------
+    # JSON schema
     def _item_schema(self) -> dict:
         props = {}
         for f in self.fields:
@@ -149,7 +122,7 @@ class SemExtract(Operator):
             lines.append(f"- {f.name} ({f.type}): {f.description}{choice}")
         return "\n".join(lines)
 
-    # --- one row / one batch per call ----------------------------------------
+    # one row / one batch per call
     def _extract_one(self, row: dict) -> dict | None:
         prompt = f"{self.instruction}\n\n[텍스트]\n{_render(self.template, row)}\n\n[속성]\n{self._field_doc()}"
         r = self.client.chat(prompt, self.model, system=self.SYSTEM, schema=self._item_schema())
@@ -219,9 +192,7 @@ class SemExtract(Operator):
         return f"SemExtract({', '.join(f.name for f in self.fields)}; model={self.model})"
 
 
-# ===========================================================================
 # SemFilter (+ model cascade)
-# ===========================================================================
 def p_true_from_logprobs(logprobs: list | None) -> float | None:
     """
     For an answer of the form {"answer": true/false}, find the 'true'/'false' token
@@ -350,9 +321,7 @@ class SemFilter(Operator):
         return f"SemFilter('{self.condition}'; model={self.model}{c})"
 
 
-# ===========================================================================
 # SemAgg
-# ===========================================================================
 class SemAgg(Operator):
     """
     Combines all input rows into a single summary/answer row using one LLM call.
@@ -413,9 +382,7 @@ class SemAgg(Operator):
         return f"SemAgg('{self.instruction}'; model={self.model})"
 
 
-# ===========================================================================
-# RAGFilter (Baseline comparison for Assignment Section 2.2)
-# ===========================================================================
+# Retrieval baseline
 def _cosine_similarities(query_text: str, doc_texts: list[str],
                          client: LLMClient | None = None,
                          embed_model: str | None = None) -> list[float]:
@@ -443,15 +410,7 @@ def _cosine_similarities(query_text: str, doc_texts: list[str],
 
 
 class RAGFilter(Operator):
-    """
-    Standard top-k RAG baseline (Assignment Section 2.2):
-      1) Retrieve top-`top_k` rows most similar to `condition` (dense embeddings or TF-IDF)
-      2) Send ONLY those retrieved rows in ONE single LLM call to pick matching indices.
-
-    Demonstrates why RAG struggles on bulk-processing queries:
-      - Fixed `top_k` causes recall collapse when many rows satisfy the condition
-      - Embedding similarity does not reliably handle negation ("급경사가 아니며...")
-    """
+    """Retrieve the top-k rows and ask the model to select matching indices in one call."""
     name = "RAGFilter"
     semantic = True
 

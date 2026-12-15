@@ -1,17 +1,4 @@
-"""
-Answer one natural-language apartment query with the Optimized pipeline (no benchmarking).
-
-SQL filter -> hospital/park spatial joins (+ walking-network check for 도보/횡단보도 queries)
--> LLM park feature extraction -> LLM suitability filter (small model, uncertain rows
-escalated to the cascade model) -> ranking -> LLM recommendation summary.
-
-Park and hospital steps run only when the query asks for them. A park with a distance but
-no wording about the kind of park keeps every park in range (no park LLM calls).
-
-Usage:
-    python scripts/run_query.py --query "마포구 15억 원 이하 아파트 중 횡단보도 없이 걸어갈 수 있는 공원이 있고, 그 공원에서 수변 산책을 즐길 수 있는 곳을 추천해줘."
-    python scripts/run_query.py --query "..." --model qwen3.5:2b --cascade-model qwen3.5:9b --top-k 5
-"""
+"""Rank apartments for a single query. Use --verbose to inspect each step."""
 from __future__ import annotations
 
 import argparse

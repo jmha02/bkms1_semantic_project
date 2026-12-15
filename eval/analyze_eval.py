@@ -1,23 +1,4 @@
-"""
-Aggregate eval/run_eval.py outputs into tables, confidence intervals and figures.
-
-Outputs (in --out-dir, default --results-dir):
-  summary.md              all tables below, ready to paste into the slide deck
-  table_overall.csv       per config: accuracy (95% bootstrap CI) + cost
-  table_category.csv      per config x category: mean apartment F1
-  table_paired.csv        paired bootstrap difference vs the reference config
-  table_parser.csv        slot accuracy of the query parser per category/form
-  table_errors.csv        error taxonomy per config
-  error_cases.csv         failed queries with gold vs predicted, for manual error analysis
-  fig_cost_accuracy.png   mean LLM calls per query vs mean F1 (with 95% CI)
-  fig_category_f1.png     config x category F1 heatmap
-
-All config comparisons use only the queries every compared config has finished
-(the common set), so differences are paired and not caused by different subsets.
-
-Usage:
-    python eval/analyze_eval.py --results-dir results/eval --ref Optimized_Cascade
-"""
+"""Compare configurations on shared query IDs using paired bootstrap intervals."""
 from __future__ import annotations
 
 import argparse
@@ -120,7 +101,7 @@ def main():
     dc["error_type"] = dc.apply(error_type, axis=1)
     n_common = len(common)
 
-    # ---- overall table ---------------------------------------------------------------
+    # overall table
     rows = []
     for c in cfgs:
         g = dc[dc["config"] == c]
@@ -139,11 +120,11 @@ def main():
     overall = pd.DataFrame(rows).set_index("config")
     overall.to_csv(out / "table_overall.csv", encoding="utf-8-sig")
 
-    # ---- per category ----------------------------------------------------------------
+    # per category
     cat = dc.pivot_table(index="config", columns="category", values="f1", aggfunc="mean").reindex(cfgs)
     cat.to_csv(out / "table_category.csv", encoding="utf-8-sig")
 
-    # ---- paired bootstrap vs reference -------------------------------------------------
+    # paired bootstrap vs reference
     paired = []
     if a.ref in cfgs:
         ref = dc[dc["config"] == a.ref].set_index("qid")
@@ -163,14 +144,14 @@ def main():
     paired = pd.DataFrame(paired).set_index("config") if paired else pd.DataFrame()
     paired.to_csv(out / "table_paired.csv", encoding="utf-8-sig")
 
-    # ---- parser accuracy (config-independent; use one config's rows) -------------------
+    # parser accuracy (config-independent; use one config's rows)
     one = dc[dc["config"] == cfgs[0]].copy()
     sm = pd.json_normalize(one["slot_match"]).set_index(one.index).astype(float)
     parser = pd.concat([one[["category", "form"]], sm, one["parse_ok"]], axis=1) \
         .groupby(["category", "form"]).mean(numeric_only=True)
     parser.to_csv(out / "table_parser.csv", encoding="utf-8-sig")
 
-    # ---- paraphrase consistency (A vs B of the same group) -------------------------------
+    # paraphrase consistency (A vs B of the same group)
     cons = []
     for c in cfgs:
         g = dc[(dc["config"] == c) & dc["form"].isin(["A", "B"])]
@@ -180,7 +161,7 @@ def main():
         cons.append({"config": c, "groups": len(same), "same_answer_A_vs_B": np.mean(same) if same else np.nan})
     cons = pd.DataFrame(cons).set_index("config")
 
-    # ---- error taxonomy ------------------------------------------------------------------
+    # error taxonomy
     errs = pd.crosstab(dc["config"], dc["error_type"]).reindex(cfgs)
     errs.to_csv(out / "table_errors.csv", encoding="utf-8-sig")
     qtext = pd.read_csv(a.queries)[["qid", "query", "slots"]]
@@ -189,13 +170,13 @@ def main():
          "n_gold", "n_pred", "f1", "park_fp", "park_fn", "error"]]
     cases.to_csv(out / "error_cases.csv", index=False, encoding="utf-8-sig")
 
-    # ---- figures ---------------------------------------------------------------------------
+    # figures
     try:
         _figures(overall, dc, cat, a.ref, out)
     except ImportError:
         print("matplotlib not installed; skipping figures")
 
-    # ---- summary.md ------------------------------------------------------------------------
+    # summary.md
     cats_n = dc[dc["config"] == cfgs[0]]["category"].value_counts().sort_index()
     parts = [
         "# Query-level evaluation summary\n",
