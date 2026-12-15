@@ -1,18 +1,6 @@
-"""
-LLM client wrapper + cost tracker.
+"""Ollama client with per-operator cost tracking and optional SQLite caching.
 
-Every semantic operator calls the LLM *only* through `LLMClient`, so the number of
-LLM calls, tokens, failures, cache hits, and latency are measured in one place
-(assignment R4/R5).
-
-- Backend: Ollama (default http://127.0.0.1:11434, configurable via `base_url` or `OLLAMA_URL`)
-- Structured output: passing a JSON Schema as Ollama's `format` forces the model to
-  answer in that shape.
-- Cache: identical (model, system, prompt, schema, options, logprobs, top_logprobs, think)
-  requests can be stored in SQLite and reused. Off by default for fair measurements.
-- Resilience: retries transient HTTP/network failures with exponential backoff;
-  `parallel_map` isolates per-item non-fatal errors so one bad row does not abort a batch.
-"""
+Set OLLAMA_URL to override the default server at http://127.0.0.1:11434."""
 from __future__ import annotations
 
 import hashlib
@@ -42,9 +30,7 @@ class FatalLLMError(RuntimeError):
     """Non-retryable LLM error (e.g. bad credentials, unknown model)."""
 
 
-# ---------------------------------------------------------------------------
 # Cost records
-# ---------------------------------------------------------------------------
 @dataclass
 class CallRecord:
     op: str                 # which pipeline step issued the call
@@ -127,9 +113,7 @@ class CostTracker:
 TRACKER = CostTracker()
 
 
-# ---------------------------------------------------------------------------
 # Cache
-# ---------------------------------------------------------------------------
 class DiskCache:
     def __init__(self, path: str):
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
@@ -149,9 +133,7 @@ class DiskCache:
             self._conn.commit()
 
 
-# ---------------------------------------------------------------------------
 # LLM client
-# ---------------------------------------------------------------------------
 @dataclass
 class LLMResponse:
     text: str

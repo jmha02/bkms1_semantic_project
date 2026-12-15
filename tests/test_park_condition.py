@@ -1,6 +1,6 @@
 """Park condition: dropped when the query has no park, free-form wording, park + distance only."""
 import pytest
-from test_domain import DeterministicMockClient
+from semop.mock import DeterministicMockClient
 
 from semop import (
     CostTracker,
@@ -178,5 +178,6 @@ def test_eval_parser_slots_for_no_park_and_free_wording():
     q = QueryParser.parse_rule("노원구 9억 이하 아파트 찾아줘. 공원은 1km 이내에 물가를 따라 걸을 수 있는 곳이면 돼.")
     sm = rv.slot_match(rv.parsed_slots(q), gold)
     assert sm["tags"] is None and sm["park"] and json.dumps(rv.parsed_slots(q), ensure_ascii=False)
+    assert rv.slot_match(rv.parsed_slots(q), gold, strict_tags=True)["tags"] is False
     # Free wording for a default-condition query is a parse error, not "not scored".
     assert rv.slot_match(rv.parsed_slots(q), {**gold, "tags": []})["tags"] is False

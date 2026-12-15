@@ -1,22 +1,13 @@
-"""
-Create a ground-truth labeling sheet (100~200 parks) for Assignment R5 evaluation.
-
-Optionally pre-fills draft labels using a strong LLM (`--judge-model`, LLM-as-a-judge)
-so team members can review and finalize `park_ground_truth.csv` quickly.
-
-Usage:
-    python scripts/create_label_template.py \
-        --parks data/seoul/parks.csv \
-        --out data/seoul/park_ground_truth_draft.csv \
-        --n 150 --priority-district 관악구 --judge-model gemma4:e4b
-"""
+"""Sample parks for manual review. Use --judge-model qwen3.5:9b to draft labels."""
 from __future__ import annotations
 
 import argparse
 import os
+import sys
 
 import pandas as pd
 
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from semop import LLMClient, SemParkFeatureExtract, SemSuitabilityFilter
 
 

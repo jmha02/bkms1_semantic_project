@@ -1,47 +1,24 @@
-"""
-Public dataset ingestion & standardization script for BKMS1 Assignment 3.
+"""Normalize apartment, hospital and park records from Seoul APIs or local files.
 
-Supports:
-  1) Direct one-shot fetching from official Seoul Open Data Plaza APIs (`--fetch-seoul-all`):
-       - SearchParkInfoService : 서울시 주요 공원현황 (133 parks, rich Korean descriptions + WGS84)
-       - OpenAptInfo           : 서울시 공동주택 아파트 정보 (2,900 complexes + WGS84)
-       - tbLnOpendataRtmsV     : 서울시 부동산 실거래가 정보 (2026 trades, joined with OpenAptInfo)
-       - LOCALDATA_010101      : 서울시 병원 인허가 정보 (931 hospitals, EPSG:5174 -> WGS84)
-  2) Merging optional National Urban Park Standard CSV (`--national-parks`, data.go.kr)
-     to scale Seoul parks from 133 -> 1,500+ records.
-  3) Local CSV / CP949 / Excel / JSON files (`--parks`, `--apartments`, `--hospitals`).
-
-Examples:
-    # Fetch all 4 real Seoul datasets in one command (requires free Seoul Open Data API key)
-    export SEOUL_API_KEY="your-key"
-    python scripts/prepare_data.py --fetch-seoul-all --out-dir data/seoul
-
-    # Same + merge National Urban Park Standard CSV (data.go.kr)
-    python scripts/prepare_data.py --fetch-seoul-all \
-        --national-parks raw/전국도시공원정보표준데이터.csv --out-dir data/seoul
-
-    # Standardize locally downloaded CSV/XLSX files
-    python scripts/prepare_data.py \
-        --parks raw/seoul_parks.csv \
-        --apartments raw/seoul_rtms.csv --apartment-coords raw/seoul_apt_info.csv \
-        --hospitals raw/seoul_hospitals.csv --out-dir data/seoul
-"""
+Use --fetch-seoul-all with SEOUL_API_KEY, or pass local files with --parks,
+--apartments and --hospitals. Write new datasets outside data/seoul to keep
+the evaluation inputs intact."""
 from __future__ import annotations
 
 import argparse
 import os
+import sys
 import re
 from typing import Iterable
 
 import pandas as pd
 import requests
 
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from semop.sample_data import make_sample_dataset
 
 
-# ---------------------------------------------------------------------------
 # Flexible file reader & helpers
-# ---------------------------------------------------------------------------
 def read_any_table(path: str) -> pd.DataFrame:
     ext = os.path.splitext(path)[1].lower()
     if ext in (".xlsx", ".xls"):
@@ -132,9 +109,7 @@ def _convert_projected_xy_to_wgs84(x_series: pd.Series, y_series: pd.Series) -> 
     return lats, lons
 
 
-# ---------------------------------------------------------------------------
 # Seoul Open Data Plaza paginated fetcher
-# ---------------------------------------------------------------------------
 def fetch_seoul_api(api_key: str, service: str, max_rows: int = 5000,
                     page_size: int = 1000, extra_path: str = "") -> pd.DataFrame:
     """Fetch paginated JSON rows from `http://openapi.seoul.go.kr:8088/{key}/json/{service}/...`."""
@@ -163,9 +138,7 @@ def fetch_seoul_api(api_key: str, service: str, max_rows: int = 5000,
     return pd.DataFrame(rows)
 
 
-# ---------------------------------------------------------------------------
 # Standardizers per table
-# ---------------------------------------------------------------------------
 def _coalesce_cols(df: pd.DataFrame, candidates: Iterable[str]) -> pd.Series | None:
     """Return the first non-empty string value across matching candidate columns."""
     found = []
@@ -320,8 +293,8 @@ def standardize_apartments(df: pd.DataFrame, coords_df: pd.DataFrame | None = No
     out["district"] = _extract_gu(work[gu_c]) if gu_c else ""
     out["price_manwon"] = _parse_price_manwon(work[price_c])
     out["area_m2"] = pd.to_numeric(work[area_c], errors="coerce") if area_c else 84.0
-    out["lat"] = pd.to_numeric(work[lat_c], errors="coerce") if lat_c else pd.NA
-    out["lon"] = pd.to_numeric(work[lon_c], errors="coerce") if lon_c else pd.NA
+    out["lat"] = pd.to_numeric(work[lat_c], errors="coerce") if lat_c else float("nan")
+    out["lon"] = pd.to_numeric(work[lon_c], errors="coerce") if lon_c else float("nan")
     if id_c:
         out["apt_id"] = work[id_c].astype(str)
 

@@ -1,17 +1,4 @@
-"""
-RAG vs Semantic Operator comparison benchmark (Assignment Section 2.2).
-
-Compares KeywordFilter, Dense/TF-IDF Top-K RAGFilter, SemFilter, and Model Cascade
-on park-level ground truth, plus end-to-end apartment recommendation pipelines for
-any target natural-language query (`--query`).
-
-Outputs saved to `--out-dir` (default: results/rag_benchmark):
-  - rag_vs_semfilter.csv   : Park-level filtering (Keyword vs RAG(k=10/20/40/80) vs SemFilter/Cascade)
-  - rag_negation_top20.csv : Top-20 parks retrieved by embeddings (negation/steep-slope analysis)
-  - query_pipelines.csv    : End-to-end pipeline comparison for `--query`
-  - query_recommendations.csv : Top recommended apartments for `--query`
-  - summary.md + 2 PNG charts
-"""
+"""Compare retrieval cutoffs on labeled parks and run the Seocho-gu benchmark."""
 from __future__ import annotations
 
 import argparse
@@ -54,7 +41,7 @@ DEFAULT_BENCHMARK_QUERY = (
 def run_rag_filter_sweep(parks: pd.DataFrame, gt: pd.DataFrame, condition: str,
                          small_model: str, large_model: str, embed_model: str | None,
                          ks: list[int], workers: int = 4) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    """Run leak-free Keyword + RAG + SemFilter + Model Cascade on the exact same GT set."""
+    """Compare all filters on the same labeled parks using only raw park text."""
     eval_df = _merge_parks_and_gt(parks, gt)
     truth_mask = eval_df["suitable"].astype(bool).tolist()
     slope_map = (

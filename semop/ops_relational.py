@@ -1,13 +1,4 @@
-"""
-Deterministic (non-semantic) operators. No LLM involved (assignment R2-2 / Baseline 1).
-
-- SQLFilter      : WHERE clause executed by DuckDB (price, district, ... quantitative conditions)
-- SpatialJoin    : join two tables on "distance <= d meters" (apartment <-> park / hospital)
-- GroupAgg       : GROUP BY + aggregation (e.g. number of suitable parks per apartment)
-- ScoreRank      : weighted sum of several scores, then top-K
-- KeywordExtract : rule/keyword-based attribute extraction (Baseline 1 comparison for SemExtract)
-- KeywordFilter  : rule/keyword-based text filtering (Baseline 1 comparison for SemFilter)
-"""
+"""Relational, spatial and keyword operators for pandas DataFrames."""
 from __future__ import annotations
 
 import numpy as np
