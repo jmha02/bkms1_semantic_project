@@ -12,7 +12,8 @@ dist/
 
 # Local LLM caches, logs, secrets & OS files
 *.sqlite
-!data/**/*.sqlite
+*.sqlite-*
+.venv/
 *.db
 *.log
 .env

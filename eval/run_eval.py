@@ -121,13 +121,13 @@ def parsed_slots(pq: ParsedQuery) -> dict:
     }
 
 
-def slot_match(pred: dict, gold: dict) -> dict:
+def slot_match(pred: dict, gold: dict, *, strict_tags: bool = False) -> dict:
     """True/False per slot. The tag slot is None (not scored) when the parser passed the
     query's own words to the park judge for a query with gold tags: whether such a sentence
     means "water"/"senior"/... is judged by the park-level metrics, not here."""
     g = {**gold, "tags": sorted(gold["tags"])}
     out = {k: pred[k] == g[k] for k in ("district", "max_price_manwon", "park", "tags", "hospital")}
-    if pred["tags"] == [FREE_TAG] and g["tags"]:
+    if not strict_tags and pred["tags"] == [FREE_TAG] and g["tags"]:
         out["tags"] = None
     return out
 
@@ -172,7 +172,9 @@ def run_one(cfg, q, gold, tables, client, a) -> dict:
         pq = ParsedQuery(parser_source="failed")
     parse_wall = time.perf_counter() - parse_start
     pslots = parsed_slots(pq)
-    sm = slot_match(pslots, gold_slots) if parse_error is None else {k: False for k in pslots}
+    # Hybrid explicitly predicts tags. Free text alone is not an exact tag prediction.
+    strict = a.parser == "llm" and getattr(a, "parser_strategy", None) == "hybrid"
+    sm = slot_match(pslots, gold_slots, strict_tags=strict) if parse_error is None else {k: False for k in pslots}
     rec = {"config": cfg, "qid": q["qid"], "group": q["group"], "form": q["form"],
            "category": q["category"], "split": q["split"], "parsed_slots": pslots,
            "parser": a.parser,
@@ -258,7 +260,7 @@ def select_queries(qs: pd.DataFrame, a) -> pd.DataFrame:
         groups = qs.drop_duplicates("group")
         per = max(1, round(a.sample / groups["category"].nunique() / 2))
         keep = groups.groupby("category", group_keys=False).apply(
-            lambda g: g.sample(min(len(g), per), random_state=0))["group"]
+            lambda g: g.sample(min(len(g), per), random_state=0), include_groups=False)["group"]
         qs = qs[qs["group"].isin(set(keep))]
     if a.limit:
         qs = qs.head(a.limit)

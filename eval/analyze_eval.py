@@ -95,7 +95,7 @@ def main():
 
     files = sorted(glob.glob(str(Path(a.results_dir) / "*.jsonl")))
     if not files:
-        raise SystemExit(f"no *.jsonl results in {out}")
+        raise SystemExit(f"no *.jsonl results in {a.results_dir}")
     d = pd.concat([pd.read_json(f, lines=True, dtype={"qid": str}) for f in files], ignore_index=True)
     d["error"] = d["error"].where(d["error"].notna(), None)
     failed = d["error"].map(lambda value: isinstance(value, str) and bool(value))
@@ -103,11 +103,19 @@ def main():
     d.loc[failed, score_columns] = 0.0
     d.loc[failed, "exact_match"] = False
     if a.configs:
-        d = d[d["config"].isin(a.configs.split(","))]
+        requested = a.configs.split(",")
+        missing = set(requested) - set(d["config"])
+        if missing:
+            ap.error(f"missing configurations: {sorted(missing)}")
+        d = d[d["config"].isin(requested)]
+    if d.duplicated(["config", "qid"]).any():
+        ap.error("duplicate (config, qid) results")
     cfgs = list(dict.fromkeys(d["config"]))
 
     # Common query set across configs -> paired comparison.
     common = set.intersection(*(set(g["qid"]) for _, g in d.groupby("config")))
+    if not common:
+        ap.error("no shared queries across configurations")
     dc = d[d["qid"].isin(common)].copy()
     dc["error_type"] = dc.apply(error_type, axis=1)
     n_common = len(common)
@@ -156,7 +164,7 @@ def main():
     paired.to_csv(out / "table_paired.csv", encoding="utf-8-sig")
 
     # ---- parser accuracy (config-independent; use one config's rows) -------------------
-    one = d[d["config"] == cfgs[0]].copy()
+    one = dc[dc["config"] == cfgs[0]].copy()
     sm = pd.json_normalize(one["slot_match"]).set_index(one.index).astype(float)
     parser = pd.concat([one[["category", "form"]], sm, one["parse_ok"]], axis=1) \
         .groupby(["category", "form"]).mean(numeric_only=True)

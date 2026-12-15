@@ -39,7 +39,7 @@
 
 - 기본 질의 90개를 **표현 A/B 두 가지**로 써요. 같은 정답이 나오는지로 패러프레이즈 일관성을 측정합니다.
 - 정답이 있는 지역을 중심으로 표본을 뽑고, **정답이 빈 질의는 약 10%만** 의도적으로 포함해요.
-- dev(25%)는 프롬프트·임계값 튜닝용, test는 최종 보고용이에요. **최종 수치는 test로만 보고**하세요.
+- dev(44개)는 프롬프트·임계값 튜닝용, test는 최종 보고용이에요. **최종 수치는 test로만 보고**하세요.
 
 **지표**
 - 정확도: 아파트 집합 Precision/Recall/F1, 정확히 일치한 비율(exact match), P@k
@@ -66,32 +66,15 @@
 
 ## 실행 순서
 
-```bash
-conda activate semop
-python eval/make_queries.py          # queries.csv (200개, seed 고정)
-python eval/build_gold.py            # gold.jsonl
+[설치 및 전체 실행](../README.md)을 먼저 참고하세요. 아래는 중단된 main 평가를 같은 코드, 모델, 데이터와 옵션으로 이어서 실행하는 예입니다. 이미 기록된 qid는 오류 행까지 건너뜁니다. 오류가 있거나 설정을 바꿨다면 새 경로에서 시작하세요.
 
-# 1) 팀 설정 5개, test 전체(156개)
-python eval/run_eval.py --split test
-# 2) 비싼 설정은 유형별로 고르게 뽑은 부분집합(22개)
-python eval/run_eval.py --configs Baseline2_Unoptimized,Optimized_Large --split test --sample 30
-# 3) 임계값 비교와 질의 간 캐시 재사용
-python eval/run_eval.py --configs Optimized_Cascade_Wide,Optimized_Cascade_Wide_Cached --split test
+~~~bash
+configs=Baseline1_Keyword,Baseline_RAG_Global,Baseline_RAG_Pushdown,Optimized_Pushdown,Optimized_Cascade,Optimized_Cascade_Wide
+python eval/run_eval.py --parser llm --parser-strategy hybrid --configs "$configs" --out-dir results/main
+python eval/analyze_eval.py --results-dir results/main/llm_hybrid --configs "$configs"
+~~~
 
-# 메인 표 (results/eval/)
-python eval/analyze_eval.py --configs Baseline1_Keyword,Baseline_RAG_Global,Baseline_RAG_Pushdown,Optimized_Pushdown,Optimized_Cascade
-# 부분집합(22개) 비교
-python eval/analyze_eval.py --configs Baseline1_Keyword,Baseline_RAG_Global,Baseline_RAG_Pushdown,Baseline2_Unoptimized,Optimized_Pushdown,Optimized_Large,Optimized_Cascade --out-dir results/eval/subset
-# cascade 임계값·캐시 비교
-python eval/analyze_eval.py --configs Optimized_Pushdown,Optimized_Cascade,Optimized_Cascade_Wide,Optimized_Cascade_Wide_Cached --out-dir results/eval/cascade
-```
-
-- 중간에 멈춰도 다시 실행하면 이어서 돌아가요. 이미 끝난 질의는 건너뛰어서 첫 실행(cold)의 비용이 보존됩니다.
-- `--mock`: LLM 없이 전체 흐름만 점검하는 옵션이에요. 결과는 `results/eval/<parser>/mock/`에 저장돼요.
-- **실제 소요 시간** (로컬 qwen3.5, 질의당 평균):
-  - Baseline1_Keyword 0.2초, Baseline_RAG_Pushdown 3.6초, Baseline_RAG_Global 16초
-  - Optimized_Pushdown 17초, Optimized_Cascade 21초, Optimized_Large 78초
-  - Baseline2_Unoptimized 약 8분 (질의당 LLM 452회). 반드시 `--sample`로 줄여서 돌리세요.
+분석기는 설정별 공통 qid만 집계합니다. 최종 보고 전에 n=156, errors=0, failures=0을 확인하세요. Cascade의 warm 실행은 파싱 이후 파이프라인만 재실행합니다. 기본 Cascade에만 요약이 포함되므로 Wide와의 단순 호출 수 차이를 승급 횟수로 해석할 수 없습니다. 9b 호출에는 파서도 포함됩니다.
 
 ## 해석할 때 주의할 점 (발표 '한계'에 포함 권장)
 
@@ -124,7 +107,7 @@ python eval/run_eval.py --mock --parser gold --limit 2
 기존 동의어 20개는 회귀 집합으로 사용하고, 실제 LLM 파서의 성능은 새 표현 및 부정·조건 생략·복합 단위가 포함된 별도 집합에서 검증해야 합니다.
 
 
-LLM 파서 전략은 `--parser-strategy grounded`(기본, 원문 후보 제한) 또는 `extract`(기존 추출)로 비교합니다. LLM 결과는 `results/eval/llm_grounded/`, `results/eval/llm_extract/`에 분리 저장하며 규칙/정답 슬롯 결과 경로는 유지합니다. 원문 후보 제한은 `ignored`와 함께 기록되며 [전략 비교 기록](parser/README.md)에 실제 모델 진단이 있습니다.
+LLM 파서 전략은 `hybrid`(기본), `grounded`(원문 후보 제한) 또는 `extract`(기존 추출)로 비교합니다. LLM 결과는 `results/eval/llm_grounded/`, `results/eval/llm_extract/`에 분리 저장하며 규칙/정답 슬롯 결과 경로는 유지합니다. 원문 후보 제한은 `ignored`와 함께 기록되며 [전략 비교 기록](parser/README.md)에 실제 모델 진단이 있습니다.
 
 ## 현재 수정본의 기존 평가셋 검증
 

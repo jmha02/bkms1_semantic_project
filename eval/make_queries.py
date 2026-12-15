@@ -10,7 +10,7 @@ Each base query is written in two surface forms that keep the parser keywords
 Category R uses synonyms the rule parser does not know -> robustness.
 
 Usage:
-    python eval/make_queries.py --n-base 90 --n-robust 20 --out eval/queries.csv
+    python eval/make_queries.py --n-base 90 --n-robust 20 --out generated_queries.csv
 """
 from __future__ import annotations
 
@@ -150,7 +150,7 @@ def main():
                     help="share of queries whose gold answer is intentionally empty (no-answer cases)")
     ap.add_argument("--dev-frac", type=float, default=0.25, help="share of base groups used for tuning")
     ap.add_argument("--seed", type=int, default=7)
-    ap.add_argument("--out", default=str(EVAL_DIR / "queries.csv"))
+    ap.add_argument("--out", default="generated_queries.csv")
     args = ap.parse_args()
 
     rng = random.Random(args.seed)

@@ -1,29 +1,60 @@
-# BKMS1 Project 3: Semantic Operators (`semop`)
+# 팀 15 · 서울 아파트 추천 시스템
 
-Urban-engineering apartment recommendation system combining deterministic relational/spatial operators (`DuckDB`, `Pandas`) with LLM-based semantic operators (`Ollama`).
+구·가격·병원 거리와 공원 도보 경로를 먼저 계산한 뒤, 남은 공원의 설명과 시설 목록에서 속성을 추출하고 질의에 맞는 공원을 판정합니다. 아파트별로 집계해 순위를 계산하고 선택적으로 요약을 생성합니다.
 
-## Installation
+## 제출 코드 실행
 
-```bash
-# Python environment
-conda create -n semop --override-channels -c conda-forge python=3.11 -y
-conda activate semop
-pip install -e ".[experiments,dev]"
+압축을 푼 폴더 최상위에서 실행합니다. Linux x86-64, CPython 3.10.12에서 검증했습니다. Ubuntu에서 venv 생성이 실패하면 python3.10-venv 패키지를 설치하세요. 의존성 설치에는 인터넷이 필요합니다. 서울 CSV와 보행망, 질의 및 정답이 포함되어 있어 별도의 API 키는 필요 없습니다.
 
-# Ollama (local LLM server)
-# macOS:
-brew install ollama
-# Linux:
-# curl -fsSL https://ollama.com/install.sh | sh
+~~~bash
+python3.10 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements-linux-py310.txt
+python -m pytest -q
+python examples/run_benchmark.py --mock
+python eval/reproduce.py offline
+~~~
 
-OLLAMA_NUM_PARALLEL=4 OLLAMA_FLASH_ATTENTION=1 nohup ollama serve > logs/ollama.log 2>&1 &
+마지막 명령은 6개 유형에서 A/B 그룹 단위로 추출한 22개 질의를 9개 설정으로 실행합니다. 모의 응답과 TF-IDF를 사용하므로 실행 경로 점검에만 사용하세요. 결과는 results/offline/rule/mock/summary.md에 기록합니다.
+
+## 실제 모델 평가
+
+Ollama를 설치하고 서버가 없는 경우 별도 터미널에서 실행합니다.
+
+~~~bash
+OLLAMA_NUM_PARALLEL=4 OLLAMA_FLASH_ATTENTION=1 ollama serve
+~~~
+
+가상환경을 활성화한 터미널에서 아래 명령을 실행합니다. 기본 주소는 http://127.0.0.1:11434 입니다. 다른 포트에서는 Ollama의 OLLAMA_HOST와 Python의 OLLAMA_URL을 같은 서버로 지정합니다.
+
+~~~bash
 ollama pull qwen3.5:2b
 ollama pull qwen3.5:9b
-ollama pull bge-m3   # dense Korean embeddings for RAG baseline comparison
+ollama pull bge-m3
+ollama list
+python eval/reproduce.py smoke
+python eval/check_parser_bank.py --strategy hybrid
+~~~
 
-# Verify Ollama
-curl http://127.0.0.1:11434/api/version
-```
+- smoke는 test의 q022A/B(빈 정답), q033A(공원 조건 없음), q052A(병원·보행망·횡단보도)를 6개 설정으로 비교합니다. 파서 단독 검증은 dev 44개와 test 156개를 모두 사용하고 results/bank_validation/summary.csv를 만듭니다.
+- 다음 두 명령은 수 시간이 걸릴 수 있습니다. main은 test 156개에 Keyword, RAG Global, RAG Pushdown, Optimized Pushdown, Cascade(0.3~0.7), Cascade Wide(0.2~0.9)를 적용합니다. cost는 동일한 22개 질의에서 Unoptimized와 Pushdown의 F1, 호출, 토큰, 시간을 비교합니다. 모두 하이브리드 파서와 라벨 공원 226개를 사용합니다.
+
+~~~bash
+python eval/reproduce.py main
+python eval/reproduce.py cost
+~~~
+
+각 모드의 `results/<모드>/llm_hybrid/`에 설정별 JSONL, summary.md, table_overall.csv, table_paired.csv, 오류 사례와 그림이 생성됩니다. 재실행할 때는 새 경로를 지정하세요. 예를 들어 `python eval/reproduce.py smoke --out-dir results/smoke2`를 사용합니다. 재개와 지표 정의는 [평가 안내](eval/README.md), 실제 결과와 한계는 [검증 기록](VERIFICATION.md)을 참고하세요.
+
+## 평가 입력 검증
+
+제출한 eval/queries.csv와 eval/gold.jsonl을 그대로 사용하세요. 현재 라벨로 질의를 다시 샘플링하면 같은 seed에서도 다른 질의가 나옵니다. 고정 질의로 정답만 재계산하는 방법은 다음과 같습니다.
+
+~~~bash
+mkdir -p results
+python eval/build_gold.py --out results/rebuilt.jsonl
+cmp eval/gold.jsonl results/rebuilt.jsonl
+~~~
 
 ## Quickstart & Experiments
 
@@ -97,55 +128,6 @@ python examples/run_benchmark.py --data-dir data/seoul \
 - **LLM 판정·요약 오류 가능성.** 공원 속성과 적합성은 공원 설명문만으로 판단하며, 요약 문장(SemAgg)이 표의 수치를 잘못 비교할 수 있습니다. 순위의 근거는 표의 `score`입니다.
 - **실행 환경.** `semop` import 시 shapely, scipy, pyproj가 필요합니다(`pip install -e .`). Ollama는 요청을 하나씩 처리하므로 다른 실행이 돌고 있으면 대기하다 300초 후 시간 초과로 실패할 수 있습니다. `run_query.py`의 캐시는 `--data-dir`과 관계없이 기본적으로 `data/seoul/query_cache.sqlite`에 저장됩니다(`--cache`로 변경).
 
-### 벤치마크 실행
-
-```bash
-# 1. Unit & integration tests (offline, no Ollama needed)
-pytest -v
-
-# 2. Offline dry-run benchmark (Baseline 1 vs Baseline 2 vs Optimized)
-python examples/run_benchmark.py --mock
-
-# 3. Fetch real Seoul Open Data Plaza datasets + merge National Urban Park Standard CSV
-SEOUL_API_KEY="your-key" python scripts/prepare_data.py \
-  --fetch-seoul-all \
-  --national-parks data/raw/national_parks_seoul.csv \
-  --national-with-facilities-only \
-  --out-dir data/seoul
-
-# 4. Generate ground-truth draft labels (review and verify before evaluation)
-python scripts/create_label_template.py \
-  --parks data/seoul/parks.csv \
-  --out data/seoul/park_ground_truth.csv \
-  --n 200 --judge-model qwen3.5:9b --cache data/seoul/judge_cache.sqlite
-
-# 5. Run full R4/R5 evaluation suite (Gwanak-gu: Extraction, Cascade, End-to-End Pipelines)
-python scripts/run_experiments.py \
-  --data-dir data/seoul \
-  --ground-truth data/seoul/park_ground_truth.csv \
-  --query "서울시 관악구에서 10억 원 이하의 아파트 중 800m 이내에 공원이 있고, 10km 이내에 대형병원이 있는 아파트를 추천해줘." \
-  --small-model qwen3.5:2b --large-model qwen3.5:9b \
-  --batch-sizes 1,2,4 --workers 4 --extrapolate-parks 2000 \
-  --out-dir results/seoul_qwen35_cascade
-
-# 6. Run RAG (bge-m3) comparison & multi-query benchmark (e.g. Seocho-gu)
-python scripts/run_rag_benchmark.py \
-  --data-dir data/seoul \
-  --ground-truth data/seoul/park_ground_truth.csv \
-  --query "서울시 서초구에서 25억 원 이하의 아파트 중 1.2km 이내에 산책과 휴식에 적합한 공원이 있고, 10km 이내에 대형병원이 있는 아파트를 추천해줘." \
-  --small-model qwen3.5:2b --large-model qwen3.5:9b --embed-model bge-m3 \
-  --workers 4 --out-dir results/rag_benchmark
-```
-
-## Running on a GPU Server
-
-- **Direct server run**: clone the repo, copy `data/seoul/` via `scp`, then run `bash scripts/setup_server.sh qwen3.5:2b qwen3.5:9b`.
-- **Remote Ollama via SSH tunnel**: keep code/data locally and offload LLM calls to a GPU server:
-  ```bash
-  ssh -N -L 11435:127.0.0.1:11434 <user>@<gpu-server>
-  OLLAMA_URL="http://127.0.0.1:11435" python scripts/run_experiments.py --data-dir data/seoul ...
-  ```
-
 ## Project Structure
 
 - `semop/llm.py`: `LLMClient` (Ollama `/api/chat` & `/api/embed`, retries/backoff, `rpm` limit, SQLite `DiskCache`, `CostTracker`, `parallel_map`)
@@ -173,18 +155,4 @@ python scripts/run_query.py --parser llm --parser-strategy hybrid --parser-model
   --query "관악구 10억 이하, 물가를 따라 걸을 수 있는 공원까지 800m, 병원까지는 3km인 아파트"
 ```
 
-`semop/query_plan.py`의 `QueryIntent`는 원문 조건을 보관하고, `ParsedQuery`는 실행에 사용할 조건을 보관합니다. LLM은 원문 근거, 시설별 거리 표현과 방식, 공원 정성 조건을 추출합니다. 코드는 JSON 필드·타입·원문 근거·단위를 검증하고 미터/만원으로 변환합니다. LLM이 누락하거나 잘못 해석한 의미까지 원문 일치 검사로 보장할 수는 없으므로 실제 모델 평가는 별도로 필요합니다.
-
-- 조건이 없는 시설은 `null`이며 조인하지 않습니다. 공원 없는 질의는 Semantic Operator도 실행하지 않습니다.
-- 요청한 시설의 거리만 생략됐을 때 공원 직선 500m / 도보 1km / 병원 직선 10km를 적용하고 `defaults_applied`에 기록합니다. 정성 요구가 없으면 고령자·수변 조건을 추가하지 않습니다.
-- 정성 요구는 원문을 유지합니다. 부정 조건은 부정 표현 그대로 전달하고, water/walkenv/senior 분류는 평가용으로만 사용합니다.
-- 지원 범위는 자치구 1개, 가격 상한, 시설별 거리 상한, AND로 연결된 공원 필수·제외 조건입니다. 병원 도보거리, 시설 부재 요구, OR/범위/하한, 선호 조건의 랭킹 반영은 지원하지 않습니다. 모델은 해당 요구를 `unsupported`로 보고하도록 지시받습니다. 지원 범위 밖의 의미를 모델이 빠뜨리는 위험은 남아 있습니다.
-- 검증 실패는 오류 정보를 포함해 한 번 더 추출합니다. 다시 실패하면 `QueryParseError`로 중단하며 규칙 파서나 기본값으로 숨기지 않습니다. 연결 실패도 규칙 파서로 대체하지 않습니다.
-- `parse_rule`은 기존 실험 재현용입니다. 암묵적 조건·동의어·부정 처리 등의 기존 한계가 남아 있으며 경고를 표시합니다. 고정 조건으로 수행하는 `run_experiments.py`와 `run_rag_benchmark.py`는 기존 규칙 경로를 유지합니다.
-
-평가에서는 `--parser llm`(전체 처리), `--parser rule`(규칙 비교), `--parser gold`(정답 슬롯으로 연산자만 평가)를 선택합니다. 정답 슬롯 평가는 자연어 이해 성능을 의미하지 않습니다. 파싱 실패·시간·호출 수·토큰을 기록하며 총비용에는 파싱도 포함합니다. 실제 모델 평가 전 모의 응답 테스트의 통과율을 자연어 파싱 정확도로 해석하지 마세요.
-
-실제 Ollama로 2B/9B 파서를 비교한 진단과 남은 실패 사례는 [파서 진단 기록](eval/parser/README.md)을 참고하세요. 질의 해석 기본 모델은 `qwen3.5:9b`이며 `--parser-model`로 변경합니다. 행별 의미 판정 모델과 독립적으로 설정됩니다. 소규모 실제 모델 검사에서도 무관·부정·도보 범위·OR 해석 오류가 남아 있어 자유로운 자연어 입력의 정확성을 보증하지 않습니다.
-
-
-기본 LLM 파서는 `--parser-strategy grounded`입니다. 질의에 등장하는 수량·자치구·원문 구절을 출력 후보로 제한하여 새 값 생성과 문구 재작성을 줄입니다. `ignored`에는 무관 조건을 따로 저장합니다. 이전 자유 추출 방식은 `--parser-strategy extract`로 비교할 수 있습니다. 입력은 80어절·4000자 이하이며, 원문 후보 제한이 의미 해석의 정확성까지 보장하지는 않습니다. [실제 비교 결과](eval/parser/README.md)에 개선 수치와 남은 오류를 함께 기록했습니다.
+실험용 grounded 및 extract 전략의 진단은 [파서 기록](eval/parser/README.md)에 있습니다. 평가용 --parser refine은 규칙으로 판별하지 못한 문구를 다듬는 별도 방식입니다. --parser gold는 정답 슬롯을 입력해 연산자만 평가합니다.

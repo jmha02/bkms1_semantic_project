@@ -152,7 +152,7 @@ def main():
             print(f"- {r.apt_name}: {parks.get(r.apt_id, '')}")
 
     if res.output is not None and "answer" in res.output.columns:
-        print("\n=== 추천 요약 ===")
+        print("\n=== AI 추천 요약 (비교 오류 가능, 순위와 거리는 위 표 기준) ===")
         print(res.output.iloc[0]["answer"])
 
     totals = tracker.summary()[0] if tracker.records else {}

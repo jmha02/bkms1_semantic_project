@@ -30,12 +30,14 @@ from __future__ import annotations
 
 import argparse
 import os
+import sys
 import re
 from typing import Iterable
 
 import pandas as pd
 import requests
 
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from semop.sample_data import make_sample_dataset
 
 
@@ -320,8 +322,8 @@ def standardize_apartments(df: pd.DataFrame, coords_df: pd.DataFrame | None = No
     out["district"] = _extract_gu(work[gu_c]) if gu_c else ""
     out["price_manwon"] = _parse_price_manwon(work[price_c])
     out["area_m2"] = pd.to_numeric(work[area_c], errors="coerce") if area_c else 84.0
-    out["lat"] = pd.to_numeric(work[lat_c], errors="coerce") if lat_c else pd.NA
-    out["lon"] = pd.to_numeric(work[lon_c], errors="coerce") if lon_c else pd.NA
+    out["lat"] = pd.to_numeric(work[lat_c], errors="coerce") if lat_c else float("nan")
+    out["lon"] = pd.to_numeric(work[lon_c], errors="coerce") if lon_c else float("nan")
     if id_c:
         out["apt_id"] = work[id_c].astype(str)
 

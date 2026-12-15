@@ -19,9 +19,9 @@ class RecordingClient(LLMClient):
         return response
 
 
-def fingerprint():
-    paths=['semop/domain.py','semop/query_plan.py','semop/query_grounding.py','eval/queries.csv','eval/gold.jsonl']
-    return {path:hashlib.sha256((ROOT/path).read_bytes()).hexdigest() for path in paths}
+def fingerprint(queries):
+    paths=['semop/domain.py','semop/query_plan.py','semop/query_grounding.py','eval/run_eval.py']
+    return {"queries": hashlib.sha256(queries.read_bytes()).hexdigest(), **{path:hashlib.sha256((ROOT/path).read_bytes()).hexdigest() for path in paths}}
 
 
 def main():
@@ -33,7 +33,7 @@ def main():
     args=ap.parse_args()
     import pandas as pd
     args.out_dir.mkdir(parents=True,exist_ok=True)
-    meta=dict(model=args.model,strategy=args.strategy,sha256=fingerprint())
+    meta=dict(model=args.model,strategy=args.strategy,sha256=fingerprint(args.queries))
     manifest=args.out_dir/'manifest.json'
     if manifest.exists() and json.loads(manifest.read_text()) != meta:
         raise SystemExit('Existing output belongs to a different parser or dataset; choose a new --out-dir.')
@@ -54,7 +54,7 @@ def main():
             try:
                 pq=QueryParser().parse(row['query'],client,args.model,strategy=args.strategy)
                 slots=parsed_slots(pq)
-                match=slot_match(slots,gold)
+                match=slot_match(slots, gold, strict_tags=True)
                 record.update(parsed=asdict(pq),pred_slots=slots,slot_match=match,parse_ok=all(match.values()),error=None)
             except Exception as exc:
                 record.update(parsed=None,pred_slots=None,slot_match={key:False for key in ['district','max_price_manwon','park','tags','hospital']},parse_ok=False,error=f'{type(exc).__name__}: {exc}')
@@ -67,7 +67,7 @@ def main():
         values=['all'] if kind=='all' else sorted({r[kind] for r in rows})
         for value in values:
             subset=rows if kind=='all' else [r for r in rows if r[kind]==value]
-            summaries.append(dict(group=kind,value=value,n=len(subset),exact=sum(r['parse_ok'] for r in subset),errors=sum(r['error'] is not None for r in subset),**{key:sum(r['slot_match'][key] for r in subset) for key in subset[0]['slot_match']}))
+            summaries.append(dict(group=kind,value=value,n=len(subset),exact=sum(r['parse_ok'] for r in subset),errors=sum(r['error'] is not None for r in subset),**{key:sum(r['slot_match'][key] is True for r in subset) for key in subset[0]['slot_match']}))
     pd.DataFrame(summaries).to_csv(args.out_dir/'summary.csv',index=False)
     (args.out_dir/'summary.json').write_text(json.dumps(summaries,ensure_ascii=False,indent=2)+'\n')
     print(json.dumps(summaries,ensure_ascii=False,indent=2))
